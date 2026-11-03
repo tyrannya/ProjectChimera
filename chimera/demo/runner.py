@@ -3190,9 +3190,16 @@ class DemoRunner:
         # and it is never valued at the close instead. The reduction has
         # already been sent and is not undone by that: the ledger is still
         # saved and the completion record still written, but nothing is marked
-        # -- the ledger keeps its last real equity, Aegis is told nothing new
-        # (so the two persisted equities still agree), and the record carries no
-        # `ledger_effect`. The next minute that can value the position marks it.
+        # -- the ledger keeps its last real equity and Aegis is told nothing new
+        # (so the two persisted equities still agree). The reduction did book
+        # real fees, slippage and realised PnL into the ledger saved below,
+        # though, and every saved ledger is quoted by the record that follows
+        # it: `_state_ahead_of_log` reads the log's last `ledger_effect` against
+        # the file, so a completion record without the block would be read at
+        # every later start as a crash. The block therefore carries those
+        # cumulative figures with the last equity that was genuinely valued, and
+        # claims nothing newer. The next minute that can value the position marks
+        # it.
         try:
             mark = self.position.mark_to_market(state)
         except ValuationUnknown as exc:
@@ -3207,7 +3214,11 @@ class DemoRunner:
         # disagree and R1-b's restart reconciliation halts the campaign.
         if mark is not None and self._ledger_may_speak():
             self.risk.update_equity(float(mark.equity))
-        effect = None if mark is None else self._ledger_effect_if_readable(mark.equity)
+        # No mark: the equity is the ledger's last VALUED one, never a figure
+        # computed here. A ledger that was never valued has none to repeat, and
+        # then the block is left out, as it is for a ledger that may not speak.
+        equity = self.position.ledger.state.last_equity if mark is None else mark.equity
+        effect = None if equity is None else self._ledger_effect_if_readable(equity)
         record_hash = self._append(
             RecordKind.OPERATOR,
             int(minute) * _MS_TO_NS,
@@ -3220,9 +3231,9 @@ class DemoRunner:
                     **attribution,
                 },
                 "position_after": self._position_block(),
-                # Omitted, not zeroed, when the ledger may not speak: the
-                # flatten still happens, and its economics were persisted
-                # nowhere, so the record says nothing about them.
+                # Omitted, not zeroed, when the ledger may not speak (or was
+                # never valued): the flatten still happens, and its economics
+                # were persisted nowhere, so the record says nothing about them.
                 **({"ledger_effect": effect} if effect is not None else {}),
             },
         )

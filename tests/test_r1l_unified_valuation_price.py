@@ -44,7 +44,7 @@ from chimera.carry.hedge import (
 from chimera.demo.decision_log import RecordKind
 from chimera.demo.fixtures import MinuteShape, SyntheticFeed
 from chimera.demo.operator_actions import canonical_text
-from chimera.demo.runner import RunnerState
+from chimera.demo.runner import RecoveryCause, RunnerState
 from chimera.futures.accounting import unrealised_pnl
 from chimera.futures.executor import FlattenCause
 from chimera.recorder.contract import load_recorder_contract
@@ -609,6 +609,9 @@ def test_an_operator_flatten_on_a_minute_with_no_mark_still_completes(tmp_path):
     perpetual leg cannot fill and cannot be valued. The spot leg still reduces,
     the ledger is saved, the completion record is written -- and nothing is
     marked: the ledger keeps its last real equity and Aegis is told nothing new.
+    The reduction did pay real fees and slippage and realise real PnL, so the
+    completion record quotes those cumulative figures (the saved ledger holds
+    them) with the last equity that was genuinely valued, and nothing newer.
     """
     harness = build(tmp_path, shapes=_no_book_minutes(3, 6, mark=False))
     harness.run(7, start=T0)
@@ -616,6 +619,7 @@ def test_an_operator_flatten_on_a_minute_with_no_mark_still_completes(tmp_path):
     assert carry.leg(PERP).quantity > 0 and carry.leg(SPOT).quantity > 0
     equity = carry.ledger.state.last_equity
     aegis = harness.risk.state.equity
+    before = _last_effect(harness)
 
     outcome = harness.runner.flatten("operator reduces on a minute with no mark")
 
@@ -624,15 +628,24 @@ def test_an_operator_flatten_on_a_minute_with_no_mark_still_completes(tmp_path):
     assert carry.leg(PERP).quantity > 0, "the perpetual had no book to fill against"
     assert carry.ledger.state.last_equity == equity
     assert harness.risk.state.equity == aegis
-    completed = [
-        r
-        for r in records_of(harness, RecordKind.OPERATOR)
-        if r["operator"]["phase"] == "completed"
-    ]
-    assert len(completed) == 1
-    assert "ledger_effect" not in completed[0], "no equity was valued, so none is asserted"
     on_disk = json.loads((harness.state_dir / "carry_ledger.json").read_text("utf-8"))
     assert D(on_disk["last_equity"]) == equity
+
+    effect = _completed_flatten(harness)["ledger_effect"]
+    ledger = carry.ledger.state
+    # The economics are the ones the saved ledger holds -- and they are not the
+    # pre-flatten ones, so the record is not vacuously agreeing.
+    assert effect == {
+        "fees": str(ledger.fees),
+        "slippage": str(ledger.slippage),
+        "funding": str(ledger.net_funding),
+        "realised": str(ledger.realised),
+        "equity": str(equity),
+    }
+    assert D(effect["fees"]) > D(before["fees"])
+    assert D(effect["slippage"]) > D(before["slippage"])
+    assert D(effect["realised"]) != D(before["realised"])
+    assert effect["equity"] == before["equity"], "no new equity was valued, so none is stated"
 
 
 def test_an_operator_flatten_with_a_mark_values_what_it_left(tmp_path):
@@ -649,6 +662,105 @@ def test_an_operator_flatten_with_a_mark_values_what_it_left(tmp_path):
     expected = by_hand(carry, state, perp_price=state.mark)
     assert carry.ledger.state.last_equity == expected != equity
     assert harness.risk.state.equity == float(expected)
+    # And the record states that same mark-priced equity, beside the same
+    # cumulative economics the saved ledger holds.
+    effect = _completed_flatten(harness)["ledger_effect"]
+    assert effect["equity"] == str(expected)
+    assert effect["fees"] == str(carry.ledger.state.fees)
+    assert effect["realised"] == str(carry.ledger.state.realised)
+
+    harness.runner.shutdown("stop")
+    restarted = build(
+        tmp_path, shapes=_no_book_minutes(3, 6, mark=True), config=harness.runner.config
+    )
+    assert restarted.runner._triage_log() is None
+
+
+def _last_effect(harness) -> dict[str, str]:
+    return [r for r in harness.records() if "ledger_effect" in r][-1]["ledger_effect"]
+
+
+def _completed_flatten(harness) -> dict:
+    completed = [
+        r
+        for r in records_of(harness, RecordKind.OPERATOR)
+        if r["operator"]["phase"] == "completed"
+    ]
+    assert len(completed) == 1
+    return completed[0]
+
+
+def test_a_clean_restart_after_a_no_mark_flatten_is_not_read_as_a_crash(tmp_path):
+    """The saved ledger and the log agree, so no start reports LOG_BEHIND_STATE.
+
+    The completion record used to leave out `ledger_effect` when it could not
+    value the position. The ledger it had just booked and saved then stood ahead
+    of the log's last `ledger_effect`, and `_state_ahead_of_log` -- which cannot
+    tell that from a process killed between the save and the record -- reported
+    LOG_BEHIND_STATE on every later start, until some other record carried the
+    block. Two starts: the false triage repeated, so it is not a one-off.
+    """
+    shapes = _no_book_minutes(3, 6, mark=False)
+    harness = build(tmp_path, shapes=shapes)
+    harness.run(7, start=T0)
+    harness.runner.flatten("operator reduces on a minute with no mark")
+    assert harness.runner.position.leg(PERP).quantity > 0, "the perpetual was not valued"
+    harness.runner.shutdown("stop")
+
+    for start in (1, 2):
+        restarted = build(tmp_path, shapes=shapes, config=harness.runner.config)
+        assert restarted.runner._state_ahead_of_log() == "", f"start {start}"
+        assert restarted.runner._triage_log() is None, f"start {start}"
+        assert [
+            r for r in restarted.records() if r["kind"] == RecordKind.RECOVERY.value
+        ] == [], f"start {start}: a recovery was invented for a crash that never happened"
+        restarted.runner.shutdown("stop")
+
+
+class _Died(BaseException):
+    """A process death: not an `Exception`, so no handler in the runner absorbs it."""
+
+
+def test_a_real_crash_in_a_no_mark_flatten_is_still_read_as_log_behind_state(
+    tmp_path, monkeypatch
+):
+    """The other side: the same window, with the process actually killed.
+
+    The ledger is booked and saved; the process dies before the completion
+    record. That is section 9.3's LOG_BEHIND_STATE and it must still be
+    reported as one -- the fix writes the record, it does not teach the detector
+    to accept a ledger ahead of the log.
+    """
+    shapes = _no_book_minutes(3, 6, mark=False)
+    harness = build(tmp_path, shapes=shapes)
+    harness.run(7, start=T0)
+    runner = harness.runner
+    committed = _last_effect(harness)
+    original = runner._append
+
+    def append(kind, minute_ns, payload, *args, **kwargs):
+        operator = payload.get("operator") or {}
+        if kind is RecordKind.OPERATOR and operator.get("phase") == "completed":
+            raise _Died("killed after the ledger was saved and before its record")
+        return original(kind, minute_ns, payload, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "_append", append)
+    with pytest.raises(_Died):
+        runner.flatten("operator reduces on a minute with no mark")
+    # Non-vacuous: the file really is ahead of the log, by the flatten's fees.
+    on_disk = runner.position.ledger.state
+    assert on_disk.fees > D(committed["fees"])
+    assert not [
+        r
+        for r in records_of(harness, RecordKind.OPERATOR)
+        if r["operator"]["phase"] == "completed"
+    ]
+
+    restarted = build(tmp_path, shapes=shapes, config=runner.config)
+    triage = restarted.runner._triage_log()
+    assert triage is not None, "a crash window was silently accepted"
+    assert triage.cause is RecoveryCause.LOG_BEHIND_STATE
+    assert "fees" in restarted.runner._state_ahead_of_log()
 
 
 # ---------------------------------------------------------------------------
@@ -683,12 +795,76 @@ def test_the_mark_is_a_hashed_decision_input(tmp_path, monkeypatch):
     minute = T0 + 3 * MINUTE_MS
     harness = hedged_harness(tmp_path)
     state = harness.runner.cursor.state_for(minute)
-    moved = replace(state, mark=state.mark + 1, mark_high=state.mark + 1)
+    # ONLY the mark moves. `mark_high` is its own hashed input, so moving the two
+    # together lets a hash that dropped `mark` pass through `mark_high` alone.
+    moved = replace(state, mark=state.mark + 1)
+    assert moved.mark_high == state.mark_high
+    assert {k: v for k, v in moved.canonical().items() if k != "mark"} == {
+        k: v for k, v in state.canonical().items() if k != "mark"
+    }, "every canonical input but the mark is fixed"
     assert moved.canonical()["mark"] != state.canonical()["mark"]
 
+    from chimera.demo.rules import canonical_hash
     from chimera.demo.runner import _inputs_hash
 
     assert _inputs_hash(moved) != _inputs_hash(state)
+
+    # The witness can tell: a hash taken over everything BUT the mark -- the
+    # mutant this test exists to refuse -- does not move on this pair, so the
+    # assertion above would fail against it.
+    def without_mark(s) -> str:
+        return canonical_hash({k: v for k, v in s.canonical().items() if k != "mark"})
+
+    assert without_mark(moved) == without_mark(state)
+
+    # And the mark_high side, alone, so neither input hides behind the other.
+    higher = replace(state, mark_high=state.mark_high + 1)
+    assert higher.mark == state.mark
+    assert _inputs_hash(higher) != _inputs_hash(state)
+
+
+def test_the_running_identity_is_taken_on_the_closes_when_the_perpetual_is_flat(tmp_path):
+    """Section 6.5's identity reads the CLOSES, in a state where only they exist.
+
+    Not equivalent to a mark-priced identity, which the PR first claimed. The
+    identity is price-independent while the perpetual is held, and a held
+    perpetual with no mark is refused before it is reached -- but that is not the
+    only state the identity runs in. When an executor's accumulators have been
+    reset (`FuturesStore.adopt_after_unreadable`), `_reconcile_ledger` disputes
+    `perp_ledger_regressed` and RETURNS before `book_position`, so the ledger
+    keeps its `quantity` and `perp_entry` while the perpetual is flat. An
+    operator flatten on a minute where the perpetual has a book and no mark then
+    reaches the identity with no mark at all: the closes are all there is.
+    Substituting the mark there is a `TypeError` after both legs have moved.
+    """
+    shapes = {f"um:{DAY}": {i: MinuteShape(mark=False) for i in range(3, 7)}}
+    harness = build(tmp_path, shapes=shapes)
+    harness.run(7, start=T0)
+    carry = harness.runner.position
+    assert carry.leg(PERP).quantity > 0 and carry.leg(SPOT).quantity > 0
+    assert harness.runner.cursor.state_for(T0 + 6 * MINUTE_MS).mark is None
+
+    # The executor's accumulators were reset (`adopt_after_unreadable` starts a
+    # fresh `FuturesState`), so the carry ledger has booked more cumulative fee
+    # for the leg than the executor now reports -- by more than the exit it is
+    # about to send adds -- and fees never fall.
+    carry.perp.store.state.ledger.trading_fees = D("0")
+    carry.ledger.state.perp.fees *= 10
+    outcome = harness.runner.flatten("operator reduces after the perpetual's ledger reset")
+
+    assert outcome.kind is RecordKind.OPERATOR
+    assert carry.leg(SPOT).quantity == 0 and carry.leg(PERP).quantity == 0
+    assert "perp_ledger_regressed" in (carry.ledger.disputed or "")
+    # The staged state: the ledger still describes a position the legs no longer
+    # hold, and the identity ran on it anyway.
+    assert carry.ledger.state.quantity > 0 and carry.ledger.state.perp_entry is not None
+    assert carry.ledger.state.identity_gap is not None
+    phases = [r["operator"]["phase"] for r in records_of(harness, RecordKind.OPERATOR)]
+    assert phases == ["requested", "completed"]
+    # The perpetual was flat, so nothing needed a mark and the equity is a real one.
+    assert _completed_flatten(harness)["ledger_effect"]["equity"] == str(
+        carry.ledger.state.last_equity
+    )
 
 
 # ---------------------------------------------------------------------------
