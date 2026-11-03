@@ -534,9 +534,32 @@ touched" by exactly `Q * (mark - close)`, and the reverse on a minute below it.
   perpetual leg is never valued without one, and never at the close instead:
   the safety pass halts `liquidation_unknown`, and an operator `flatten` on
   such a minute still sends both reduce-only orders, saves the ledger and
-  writes its completion record, but values nothing — no `ledger_effect`,
-  Aegis's equity unchanged — unless the perpetual reached flat. A flat
-  perpetual needs no price at all.
+  writes its completion record, but values nothing new — Aegis's equity is
+  unchanged and the ledger keeps its last real `last_equity` — unless the
+  perpetual reached flat. A flat perpetual needs no price at all.
+  * **What that completion record says.** The reduction really paid fees and
+    slippage and really realised PnL, and the ledger saved with it holds them,
+    so the record's `ledger_effect` quotes those cumulative `fees`, `slippage`,
+    `realised` and `funding` figures. Its `equity` is the ledger's last
+    genuinely valued equity — the same number the previous record carried and
+    `risk.json` still holds — not a fresh valuation and never one at the close.
+    The `position_after` block in the same record shows the perpetual still
+    held, which is how to tell the two apart. Without the block the saved
+    ledger would stand ahead of the log's last `ledger_effect`, and every later
+    start would report `LOG_BEHIND_STATE` — a crash that never happened. A
+    process that really dies between the ledger save and this record still
+    leaves exactly that state and is still reported as `LOG_BEHIND_STATE`. The
+    next minute that can value the position marks it, and its `ledger_effect`
+    carries the new equity. A ledger that was never valued has no equity to
+    repeat, and the block is then left out, as it is for a ledger that may not
+    speak.
+  * **Known limitation, not part of R1-l.** A `flatten` whose last processed
+    minute is missing an entire spot or perpetual price row (not just the
+    mark) raises `TypeError` inside the reduction, because the fill reference
+    is a `None` close. It reproduces identically on `7316f22`. If the spot row
+    is the missing one the perpetual has already been flattened when the
+    exception escapes, and no completion record is written. It needs its own
+    reviewed change.
 
 An eighth, about what a dispute does and does not cost. The carry ledger books
 each leg at its own level — the spot inventory at the spot leg's VWAP, the
