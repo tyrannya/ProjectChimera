@@ -1724,6 +1724,117 @@ def test_the_touch_bound_is_on_disk_before_the_flatten(
     assert owed_on_disk(again) == [] and legs(again.runner) == (0, 0)
 
 
+def restarted_unmarkable(where: Path, config, touch: int):
+    """A new process over the live files: the touched minute's own perpetual row
+    has landed without its book and its mark -- as it can when the process that
+    died mid-flatten was also the one writing that very minute -- and the 08:00
+    row is stamped 3 ms after the instant."""
+    again = funding_world(where, through=DUE + 2, config=config, start=False)
+    # `window_through` hands both markets one shared shape dict, so the
+    # perpetual's override replaces its own mapping rather than mutating the
+    # one the spot leg still reads.
+    shapes = window_through(DUE + 2)
+    shapes[f"um:{DAY}"] = {
+        **shapes[f"um:{DAY}"],
+        touch: MinuteShape(book=False, mark=False),
+    }
+    again.feed.write_days([DAY], shapes=shapes)
+    settle_off_schedule(again, PAY, OFF_SCHEDULE_MS)
+    assert again.runner.start() is RunnerState.HALT
+    return again
+
+
+def test_an_unmarkable_touched_minute_is_left_unfinished_not_claimed_complete(
+    tmp_path, monkeypatch
+):
+    """P2: the recovery's own partial flatten, on the touch a crash interrupted.
+
+    The crash is the already-reproduced one -- the touch recorded, the process
+    dead before the flatten, both stores still holding both legs -- and the
+    touched minute's perpetual row then lands without its book and its mark,
+    which is how the recorder can leave the very minute a dying process was
+    writing. The restart completes what it can against that minute: the spot
+    leg closes on the spot book that did arrive, and the perpetual order is
+    refused with no book to fill against, so the leg the liquidation touch
+    exists for is still open on a minute that cannot price it.
+
+    What that state owes the log is honesty, not a completion claim:
+
+    * the fees, slippage and realised PnL the spot close really incurred are
+      booked and persisted: the leg did close, and refusing to re-mark the rest
+      must not refuse to book what executed;
+    * the ledger keeps its LAST RELIABLE equity, the last mark a complete
+      minute produced: the touched minute carries no mark, so valuing the open
+      leg at its close instead is exactly the mixed pricing R1-l removed, and
+      the recovery must not reinstate it on the one minute nobody would look
+      at;
+    * the runner halts, and the HALT record's ``position_after`` states the
+      legs as they actually stand -- spot flat, perpetual held -- rather than
+      leaving the last word on the position the touch's own record;
+    * the halt reason does NOT begin ``liquidation_touch``: a partial close is
+      not the touch's own HALT, and `_interrupted_touch` must keep finding the
+      touch so no later restart mistakes the flatten for finished. The
+      asymmetric close the recovery leaves is disputed and persisted, so the
+      next start stops on that finding (`self_check`) before anything can run
+      again -- the recovery's costs are booked exactly once, and a resolve
+      that clears the dispute re-enters a branch that books nothing new.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark(harness, DUE)
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(harness.runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        harness.runner.catch_up()
+    spot_held, perp_held = legs(harness.runner)
+    assert spot_held != 0 and perp_held != 0
+    before = economics(harness.runner)
+    reliable = before["last_equity"]
+    config = harness.runner.config
+
+    again = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert again.runner.state is RunnerState.HALT
+    after = economics(again.runner)
+    assert legs(again.runner) == (0, perp_held)
+    assert after["fees"] > before["fees"], "the recovery's spot close lost its fees"
+    assert (
+        after["slippage"] > before["slippage"]
+    ), "the recovery's spot close lost its slippage"
+    assert (
+        after["realised"] != before["realised"]
+    ), "the recovery's spot close lost its realised PnL"
+    assert (
+        after["last_equity"] == reliable
+    ), "an equity was valued on a minute with no usable mark"
+    assert again.runner.halt_reason.startswith("liquidation_unfinished")
+    assert "completed" not in again.runner.halt_reason
+    halt = [r for r in again.records() if r["kind"] == "HALT"][-1]
+    assert halt["position_after"]["spot_qty"] == "0"
+    assert halt["position_after"]["perp_qty"] == str(perp_held)
+    assert halt["ledger_effect"]["equity"] == str(reliable)
+    assert again.runner._interrupted_touch() == m(DUE), (
+        "a partial close was taken for the touch's completed HALT"
+    )
+    assert fundings(again) == [] and owed_on_disk(again) == []
+    again.runner.shutdown("still halted")
+
+    later = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert later.runner.state is RunnerState.HALT
+    # The recovery's asymmetric close is a finding the first restart persisted
+    # with the ledger, and `self_check` stops on it before this recovery can
+    # run again -- so the costs are booked exactly once, never twice.
+    assert later.runner.halt_reason.startswith("dispute: asymmetric_close")
+    assert (
+        economics(later.runner) == after
+    ), "the second restart charged the same costs twice"
+    # The touch is still open: the partial close never wrote the touch's own
+    # HALT, so a resolve that clears the dispute re-enters the recovery.
+    assert later.runner._interrupted_touch() == m(DUE)
+    assert fundings(later) == []
+
+
 @pytest.mark.parametrize(
     ("offset_ms", "booked"),
     [(OFF_SCHEDULE_MS, []), (0, [(iso(DUE), INSTANT)])],

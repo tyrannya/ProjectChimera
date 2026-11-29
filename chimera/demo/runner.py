@@ -1615,6 +1615,29 @@ class DemoRunner:
         uninterrupted run reaches. It can only reduce: `emergency_reduce` sends
         reduce-only orders, and nothing opens. A store that could not be read
         is left to `reconstruct` to dispute instead.
+
+        Not every interrupted flatten can be finished. The touched minute's own
+        row can be unusable -- the process that died mid-flatten was also the
+        one writing it, and its perpetual row can land with no book to fill
+        against and no mark to value the leg with. The flatten then closes
+        what it can (the spot leg, on the spot book that did arrive) and the
+        perpetual stays open on a minute `valuation_mark` refuses, the same
+        predicate section 6.7's own check answers `liquidation_unknown` with.
+        That state is preserved as it stands, not completed by fiat and not
+        valued at the close: the fees, slippage and realised PnL the closed
+        leg really incurred are booked (the reconcile inside `emergency_reduce`
+        has already booked them) and persisted -- a `ValuationUnknown` raised
+        out of the restart would lose them -- the ledger keeps its LAST
+        RELIABLE equity, the last mark a complete minute valued, Aegis is told
+        nothing newer, and the halt reason deliberately does NOT begin
+        ``liquidation_touch``, so `_interrupted_touch` keeps finding the touch
+        and no later restart mistakes a partial close for the completed
+        sequence. The asymmetric close is itself a finding the save persists:
+        every later start stops on it (`self_check`) before this recovery can
+        run again, so no cost is ever booked twice, and a resolve that clears
+        the dispute re-enters a branch that books nothing new -- the leg that
+        closed is flat, and the leg that did not closes nothing against a book
+        that is still not there.
         """
         if any(
             executor.store.outcome is StoreLoadOutcome.UNREADABLE
@@ -1629,6 +1652,60 @@ class DemoRunner:
             self.risk.halt("liquidation_touch")
         self.position.install_quote(state)
         outcome = self.position.emergency_reduce(FlattenCause.RISK_HALT, state)
+        # P2: the flatten did not finish, and the touched minute cannot price
+        # what it left open -- `valuation_mark` refuses its mark, the same
+        # predicate `_liquidation_check` answers 6.7 with and `mark_to_market`
+        # raises `ValuationUnknown` on, so the recovery may not value the
+        # held leg at that minute's close either. What DID execute is real and
+        # is kept: `emergency_reduce`'s own `finally` has already booked the
+        # closed leg's fees, slippage and realised PnL, and the save below
+        # makes them durable rather than losing them behind a
+        # `ValuationUnknown` raised out of the restart. The ledger's
+        # `last_equity` stays the last genuinely valued mark, Aegis is told
+        # nothing newer (its persisted equity already agrees with that mark),
+        # and `_halt` journals the legs as the stores actually hold them. The
+        # reason must not begin "liquidation_touch": that prefix is the touch's
+        # OWN halt (`_interrupted_touch`), and claiming it here would close
+        # the sequence in the log and make every later start read this partial
+        # close as the completed flatten. The asymmetric close this state
+        # leaves is disputed by the reconcile and persisted by the save, so
+        # every later start stops on that finding (`self_check`) before this
+        # recovery can run again -- nothing is booked twice -- and a resolve
+        # that clears it re-enters a branch that books nothing new.
+        if (
+            self.position.leg(PERP_LEG).quantity != ZERO
+            and valuation_mark(state.mark) is None
+        ):
+            self._save_ledger()
+            self.telemetry.on_position(self.position)
+            logger.warning(
+                "RECOVERED an interrupted liquidation flatten on %s only "
+                "partially: %s; the touched minute carries no usable mark",
+                iso_minute(int(touched_ms) * _MS_TO_NS),
+                outcome.detail,
+            )
+            # The block the runbook's no-mark flatten rule requires: the
+            # reduction really paid these cumulative figures, and its equity is
+            # the ledger's last genuinely valued one, never a fresh valuation.
+            # A ledger that was never valued has none to repeat, and the block
+            # is then left out, as it is for a ledger that may not speak.
+            equity = self.position.ledger.state.last_equity
+            effect = None if equity is None else self._ledger_effect_if_readable(equity)
+            # As every halted start does: the touch's own bound decides which
+            # rows the recorded leg answers (R1-g, RR-1). An entry whose leg
+            # and window are still held is left to the ordinary path by the
+            # funding authority's own rules, unchanged here.
+            problem = self._book_owed_funding()
+            return self._halt(
+                problem
+                or (
+                    f"liquidation_unfinished: {outcome.detail}; the touched "
+                    "minute carries no usable mark, so the still-held perpetual "
+                    "leg is left as the stores hold it and the ledger keeps its "
+                    "last reliable equity"
+                ),
+                ledger_effect=effect,
+            )
         flattened = self.position.mark_to_market(state)
         self._save_ledger()
         if self._ledger_may_speak():
