@@ -665,8 +665,24 @@ with `HEDGE_CORRECTION`. The window's start is in `carry_ledger.json`, so a
 restart does not renew it. A ledger written before R1-i has no start and is
 treated as expired. Liquidation is checked on the perpetual leg's own quantity,
 so a perpetual-only position is checked. A spot-only one has nothing to
-liquidate. A touch's flatten hands Aegis the post-flatten equity, and a touch
-interrupted by a crash is completed by the next start.
+liquidate. A touch's flatten hands Aegis the post-flatten equity, and the next
+start attempts to complete a touch a crash interrupted. With any leg still
+open the touch remains unfinished: the halt usually records
+`liquidation_unfinished`, but a funding-processing error may be the first
+halt reason instead -- an unreadable settlement row, a booking a disputed
+ledger refused. The costs the flatten actually incurred -- the closed leg's
+fees, slippage and realised PnL -- are preserved with the ledger, unless the
+fee history itself is disputed: a `*_ledger_regressed` leaves the executed
+close in the executor's own accounting -- the carry ledger refuses it
+whether one leg closed or both, and `resolve --ledger` refuses to choose
+between two fee histories -- and both files keep the last equity genuinely
+valued. Even when both legs reached flat, the first halt then names the
+ledger's dispute rather than claiming the completion: the record's
+`position_after` states the flat legs, and the touch's own sequence stays
+open in the journal. A dispute that survives the recovery -- the asymmetric
+close it leaves, a regressed fee history -- surfaces at the next start,
+which stops on it before anything can run again. A touched minute with no
+usable mark never values the leg that is still held.
 
 *The crash harness.* `tests/test_r1i_crash_harness.py` runs in CI on Linux and
 Windows. It kills each transition at every persistence step and requires

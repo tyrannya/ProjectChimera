@@ -664,7 +664,13 @@ def test_the_runner_never_uses_a_telemetry_call_as_a_value():
     # halts with no tick to refresh the gauges. An operator scraping the
     # halted process must see the partial close, not the HEDGED state the
     # touch was recorded at.
-    assert len(calls) == 13, f"expected thirteen emission points, found {len(calls)}"
+    #
+    # Fourteen since P2's second shape: a fifth `on_position`, where the
+    # recovery left the OTHER leg open on a minute that CAN price it --
+    # the perpetual closed, the spot order refused -- whatever the ledger
+    # then admits to mark: the runner halts and no tick ever refreshes
+    # the gauges, so this emission does.
+    assert len(calls) == 14, f"expected fourteen emission points, found {len(calls)}"
     assert {call.func.attr for call in calls} == {
         "on_state",
         "on_log_write_error",
