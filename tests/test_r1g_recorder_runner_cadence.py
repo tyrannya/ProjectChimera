@@ -48,7 +48,7 @@ from chimera import metrics
 from chimera.carry.hedge import HedgeState
 from chimera.demo.decision_log import iso_minute
 from chimera.demo.fixtures import MinuteShape
-from chimera.demo.runner import RunnerState
+from chimera.demo.runner import RecordKind, RunnerState
 from chimera.recorder.contract import load_recorder_contract
 from chimera.recorder.events import (
     NS_PER_MILLISECOND,
@@ -836,6 +836,18 @@ def spike_mark(harness, index: int) -> None:
     path = harness.feed.normalizer.parquet_path("um", DAY)
     frame = pd.read_parquet(path)
     frame.loc[frame["minute_open_ms"] == m(index), "mark_high"] = 1_000_000_000.0
+    frame.to_parquet(path, index=False)
+
+
+def spike_mark_close(harness, index: int) -> None:
+    """The recorded mark CLOSE of minute ``index``, far past every mark before
+    it. The close is the price the equity is valued at (R1-l), so the equity
+    section 6.7's check computes on this minute is nothing like the last equity
+    the ledger saved -- while the mark HIGH, the price the threshold is
+    measured against, is the minute's own and already past the level."""
+    path = harness.feed.normalizer.parquet_path("um", DAY)
+    frame = pd.read_parquet(path)
+    frame.loc[frame["minute_open_ms"] == m(index), "mark_close"] = 1_000_000_000.0
     frame.to_parquet(path, index=False)
 
 
@@ -1724,6 +1736,764 @@ def test_the_touch_bound_is_on_disk_before_the_flatten(
     assert owed_on_disk(again) == [] and legs(again.runner) == (0, 0)
 
 
+def restarted_unmarkable(where: Path, config, touch: int, *, offset_ms: int = OFF_SCHEDULE_MS):
+    """A new process over the live files: the touched minute's own perpetual row
+    has landed without its book and its mark -- as it can when the process that
+    died mid-flatten was also the one writing that very minute -- and the 08:00
+    row is stamped ``offset_ms`` after the instant."""
+    again = funding_world(where, through=DUE + 2, config=config, start=False)
+    # `window_through` hands both markets one shared shape dict, so the
+    # perpetual's override replaces its own mapping rather than mutating the
+    # one the spot leg still reads.
+    shapes = window_through(DUE + 2)
+    shapes[f"um:{DAY}"] = {
+        **shapes[f"um:{DAY}"],
+        touch: MinuteShape(book=False, mark=False),
+    }
+    again.feed.write_days([DAY], shapes=shapes)
+    settle_off_schedule(again, PAY, offset_ms)
+    assert again.runner.start() is RunnerState.HALT
+    return again
+
+
+def test_an_unmarkable_touched_minute_is_left_unfinished_not_claimed_complete(
+    tmp_path, monkeypatch
+):
+    """P2: the recovery's own partial flatten, on the touch a crash interrupted.
+
+    The crash is the already-reproduced one -- the touch recorded, the process
+    dead before the flatten, both stores still holding both legs -- and the
+    touched minute's perpetual row then lands without its book and its mark,
+    which is how the recorder can leave the very minute a dying process was
+    writing. The restart completes what it can against that minute: the spot
+    leg closes on the spot book that did arrive, and the perpetual order is
+    refused with no book to fill against, so the leg the liquidation touch
+    exists for is still open on a minute that cannot price it.
+
+    What that state owes the log is honesty, not a completion claim:
+
+    * the fees, slippage and realised PnL the spot close really incurred are
+      booked and persisted: the leg did close, and refusing to re-mark the rest
+      must not refuse to book what executed;
+    * the ledger keeps its LAST RELIABLE equity, the last mark a complete
+      minute produced: the touched minute carries no mark, so valuing the open
+      leg at its close instead is exactly the mixed pricing R1-l removed, and
+      the recovery must not reinstate it on the one minute nobody would look
+      at;
+    * the runner halts, and the HALT record's ``position_after`` states the
+      legs as they actually stand -- spot flat, perpetual held -- rather than
+      leaving the last word on the position the touch's own record;
+    * the halt reason does NOT begin ``liquidation_touch``: a partial close is
+      not the touch's own HALT, and `_interrupted_touch` must keep finding the
+      touch so no later restart mistakes the flatten for finished. The
+      asymmetric close the recovery leaves is disputed and persisted, so the
+      next start stops on that finding (`self_check`) before anything can run
+      again -- the recovery's costs are booked exactly once, and a resolve
+      that clears the dispute re-enters a branch that books nothing new.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark(harness, DUE)
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(harness.runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        harness.runner.catch_up()
+    spot_held, perp_held = legs(harness.runner)
+    assert spot_held != 0 and perp_held != 0
+    before = economics(harness.runner)
+    reliable = before["last_equity"]
+    config = harness.runner.config
+
+    again = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert again.runner.state is RunnerState.HALT
+    after = economics(again.runner)
+    assert legs(again.runner) == (0, perp_held)
+    assert after["fees"] > before["fees"], "the recovery's spot close lost its fees"
+    assert (
+        after["slippage"] > before["slippage"]
+    ), "the recovery's spot close lost its slippage"
+    assert (
+        after["realised"] != before["realised"]
+    ), "the recovery's spot close lost its realised PnL"
+    assert (
+        after["last_equity"] == reliable
+    ), "an equity was valued on a minute with no usable mark"
+    assert again.runner.halt_reason.startswith("liquidation_unfinished")
+    assert "completed" not in again.runner.halt_reason
+    halt = [r for r in again.records() if r["kind"] == "HALT"][-1]
+    assert halt["position_after"]["spot_qty"] == "0"
+    assert halt["position_after"]["perp_qty"] == str(perp_held)
+    assert halt["ledger_effect"]["equity"] == str(reliable)
+    assert again.runner._interrupted_touch() == m(
+        DUE
+    ), "a partial close was taken for the touch's completed HALT"
+    assert fundings(again) == [] and owed_on_disk(again) == []
+    again.runner.shutdown("still halted")
+
+    later = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert later.runner.state is RunnerState.HALT
+    # The recovery's asymmetric close is a finding the first restart persisted
+    # with the ledger, and `self_check` stops on it before this recovery can
+    # run again -- so the costs are booked exactly once, never twice.
+    assert later.runner.halt_reason.startswith("dispute: asymmetric_close")
+    assert economics(later.runner) == after, "the second restart charged the same costs twice"
+    # The touch is still open: the partial close never wrote the touch's own
+    # HALT, so a resolve that clears the dispute re-enters the recovery.
+    assert later.runner._interrupted_touch() == m(DUE)
+    assert fundings(later) == []
+
+
+def restarted_spot_unfillable(where: Path, config, touch: int):
+    """A new process over the live files: the touched minute's own SPOT row has
+    landed without its book -- the spot stream was the one the dying process
+    took with it -- while the perpetual's row is whole, mark and all."""
+    again = funding_world(where, through=DUE + 2, config=config, start=False)
+    # `window_through` hands both markets one shared shape dict, so the spot's
+    # override replaces its own mapping rather than mutating the one the
+    # perpetual leg still reads.
+    shapes = window_through(DUE + 2)
+    shapes[f"spot:{DAY}"] = {
+        **shapes[f"spot:{DAY}"],
+        touch: MinuteShape(book=False),
+    }
+    again.feed.write_days([DAY], shapes=shapes)
+    settle_off_schedule(again, PAY, OFF_SCHEDULE_MS)
+    assert again.runner.start() is RunnerState.HALT
+    return again
+
+
+def restarted_both_unfillable(where: Path, config, touch: int, *, offset_ms: int = 0):
+    """A new process over the live files: the touched minute's rows landed
+    with NEITHER book -- both legs' reduce-only orders will be refused, both
+    legs stay held -- while the perpetual's mark is present and usable, so
+    the recovery values what it could not close."""
+    again = funding_world(where, through=DUE + 2, config=config, start=False)
+    shapes = window_through(DUE + 2)
+    shapes[f"um:{DAY}"] = {
+        **shapes[f"um:{DAY}"],
+        touch: MinuteShape(book=False),
+    }
+    shapes[f"spot:{DAY}"] = {
+        **shapes[f"spot:{DAY}"],
+        touch: MinuteShape(book=False),
+    }
+    again.feed.write_days([DAY], shapes=shapes)
+    settle_off_schedule(again, PAY, offset_ms)
+    assert again.runner.start() is RunnerState.HALT
+    return again
+
+
+def test_a_flatten_that_closes_only_the_perpetual_is_not_claimed_complete(
+    tmp_path, monkeypatch
+):
+    """P2, the other leg: the recovery closes the perpetual and leaves the spot.
+
+    The crash is the already-reproduced one; this time it is the touched
+    minute's SPOT row that lands without a book, while the perpetual's row is
+    whole. The restart therefore closes the perpetual, on the touched
+    minute's own perpetual book, and the spot order is refused with no book to
+    fill against: spot held, perpetual flat, on a minute that CAN price what
+    is left -- its mark is valid, and the spot leg's own rule values it at
+    its close.
+
+    The valuation rules are not the thing at fault, so they are kept: the
+    position is marked exactly as the completed path marks -- the remaining
+    spot at its close, Aegis told the same equity -- and what changes is the
+    CLAIM. The halt reason does not begin ``liquidation_touch`` and says the
+    flatten is unfinished, because the journal must not declare a liquidation
+    completed while a leg is still open, whatever the minute's mark is worth:
+    `_interrupted_touch` must keep finding the sequence so no later restart
+    mistakes a one-legged close for the completed flatten. The asymmetric
+    close is disputed and persisted as on the unfinished path, so the next
+    start stops on that finding and books nothing new.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark(harness, DUE)
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(harness.runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        harness.runner.catch_up()
+    spot_held, perp_held = legs(harness.runner)
+    assert spot_held != 0 and perp_held != 0
+    before = economics(harness.runner)
+    config = harness.runner.config
+
+    again = restarted_spot_unfillable(tmp_path / "live", config, DUE)
+    assert again.runner.state is RunnerState.HALT
+    after = economics(again.runner)
+    assert legs(again.runner) == (spot_held, 0)
+    assert after["fees"] > before["fees"], "the recovery's perpetual close lost its fees"
+    assert (
+        after["slippage"] > before["slippage"]
+    ), "the recovery's perpetual close lost its slippage"
+    assert (
+        after["realised"] != before["realised"]
+    ), "the recovery's perpetual close lost its realised PnL"
+    # The standing rules still value what is left: the remaining spot at the
+    # touched minute's own close, nothing newer and nothing invented.
+    state = again.runner.cursor.state_for(m(DUE))
+    assert again.runner.position.equity_at(state) == after["last_equity"]
+    assert after["last_equity"] != before["last_equity"]
+    assert again.runner.risk.state.equity == float(after["last_equity"])
+    # The usable valuation reaches BOTH files, not memory alone.
+    ledger_file = json.loads(
+        (again.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((again.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(after["last_equity"])
+    assert risk_file["equity"] == float(after["last_equity"])
+    assert again.runner.halt_reason.startswith("liquidation_unfinished")
+    assert "completed" not in again.runner.halt_reason
+    halt = [r for r in again.records() if r["kind"] == "HALT"][-1]
+    assert halt["position_after"]["spot_qty"] == str(spot_held)
+    assert halt["position_after"]["perp_qty"] == "0"
+    assert halt["ledger_effect"]["equity"] == str(after["last_equity"])
+    assert again.runner._interrupted_touch() == m(
+        DUE
+    ), "a one-legged close was taken for the touch's completed HALT"
+    assert fundings(again) == [] and owed_on_disk(again) == []
+    again.runner.shutdown("still halted")
+
+    later = restarted_spot_unfillable(tmp_path / "live", config, DUE)
+    assert later.runner.state is RunnerState.HALT
+    # The asymmetric close is a finding the first restart persisted with the
+    # ledger, and `self_check` stops on it before this recovery can run
+    # again -- so the costs are booked exactly once, never twice.
+    assert later.runner.halt_reason.startswith("dispute: asymmetric_close")
+    assert economics(later.runner) == after, "the second restart charged the same costs twice"
+    assert later.runner._interrupted_touch() == m(DUE)
+    assert fundings(later) == []
+    # And the usable valuation survived the second start in the file itself:
+    # the stop on the dispute changed no equity Aegis holds.
+    risk_file = json.loads((later.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert risk_file["equity"] == float(after["last_equity"])
+
+
+def restarted_perp_unfillable(where: Path, config, touch: int, *, offset_ms: int = 0):
+    """A new process over the live files: the touched minute's PERPETUAL row
+    landed without its book -- the perpetual's reduce-only order will be
+    refused, the leg stays held -- while its mark is present and usable and
+    the spot row is whole, so the spot leg closes and the minute can price
+    what it could not."""
+    again = funding_world(where, through=DUE + 2, config=config, start=False)
+    shapes = window_through(DUE + 2)
+    shapes[f"um:{DAY}"] = {
+        **shapes[f"um:{DAY}"],
+        touch: MinuteShape(book=False),
+    }
+    again.feed.write_days([DAY], shapes=shapes)
+    settle_off_schedule(again, PAY, offset_ms)
+    assert again.runner.start() is RunnerState.HALT
+    return again
+
+
+def test_the_instant_row_lands_during_an_unfinished_recovery_booked_once(
+    tmp_path, monkeypatch
+):
+    """RR-1 through the unfinished recovery: the row lands AT the instant.
+
+    The P2 world again -- the touched minute's perpetual row without its book
+    or mark, the crash before the flatten -- but the 08:00 settlement row
+    arrives stamped exactly at the instant, so the touch's own bound leaves
+    the owed entry to answer it (RR-1), and the halted start is the only
+    witness the booking will ever get: the runner never ticks again.
+
+    The booking is real money, so the evidence contract holds exactly as on
+    the completed path:
+
+    * the journal carries ONE FUNDING record -- on the first complete minute
+      after the touched one, on the leg the entry recorded -- and the entry
+      is resolved on disk by the same save that books it;
+    * the dispute the partial flatten raised does not silence the booking or
+      mask the recovery's own halt: the record is written and the reason still
+      tells the recovery's story;
+    * the last ``ledger_effect`` the journal carries is the ledger as saved --
+      built AFTER the booking, so its funding and equity include it;
+    * Aegis is told the equity the booking moved, so after a second start the
+      two persisted equities agree, and nothing is booked twice.
+
+    The same boundary with a mark that CAN price the remaining perpetual: a
+    variant world where the touched minute landed with NEITHER book, so both
+    reduce-only orders are refused and both legs stay held on a minute whose
+    mark is usable. The recovery values what it could not close, and the
+    funding row at the instant is still owed -- the row/window contract
+    charges it on the recorded leg whatever the touched minute's mark is
+    worth -- so it is booked exactly once all the same, the ledger and Aegis
+    keep agreeing after each start, and the touch stays unfinished.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark(harness, DUE)
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(harness.runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        harness.runner.catch_up()
+    assert [entry["held_until_ns"] for entry in owed_on_disk(harness)] == [INSTANT * 1_000_000]
+    config = harness.runner.config
+
+    again = restarted_unmarkable(tmp_path / "live", config, DUE, offset_ms=0)
+    assert again.runner.state is RunnerState.HALT
+    after = economics(again.runner)
+    assert after["funding_paid"] > 0, "the instant's funding was never booked"
+    assert fundings(again) == [(iso(DUE + 1), INSTANT)]
+    assert owed_on_disk(again) == []
+    assert again.runner.halt_reason.startswith(
+        "liquidation_unfinished"
+    ), "the recovery's halt was masked by the dispute its own flatten raised"
+    # The last ledger_effect the journal carries is the ledger as saved.
+    ledger = again.runner.position.ledger.state
+    last_effect = [r for r in again.records() if "ledger_effect" in r][-1]["ledger_effect"]
+    assert last_effect == {
+        "fees": str(ledger.fees),
+        "slippage": str(ledger.slippage),
+        "funding": str(ledger.net_funding),
+        "realised": str(ledger.realised),
+        "equity": str(ledger.last_equity),
+    }, "the journal's last ledger_effect does not describe the saved ledger"
+    again.runner.shutdown("still halted")
+
+    later = restarted_unmarkable(tmp_path / "live", config, DUE, offset_ms=0)
+    assert later.runner.state is RunnerState.HALT
+    assert fundings(later) == [(iso(DUE + 1), INSTANT)], "the row was booked twice"
+    assert economics(later.runner) == after
+    assert later.runner.risk.state.equity == float(
+        later.runner.position.ledger.state.last_equity
+    ), "Aegis and the ledger disagree on equity after the second start"
+    assert later.runner._interrupted_touch() == m(DUE)
+
+    # The same boundary, priced: both books missing at the touched minute, so
+    # both legs stay held on a minute whose mark is usable. The row at the
+    # instant is owed on the recorded leg all the same, and booked once.
+    held = held_over_the_instant(tmp_path / "held")
+    spike_mark(held, DUE)
+
+    def killed_again(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(held.runner.position, "emergency_reduce", killed_again)
+    with pytest.raises(RuntimeError, match="killed before"):
+        held.runner.catch_up()
+    spot_h, perp_h = legs(held.runner)
+    assert spot_h != 0 and perp_h != 0
+    assert [entry["held_until_ns"] for entry in owed_on_disk(held)] == [INSTANT * 1_000_000]
+    held_config = held.runner.config
+
+    kept = restarted_both_unfillable(tmp_path / "held", held_config, DUE)
+    assert kept.runner.state is RunnerState.HALT
+    # Both orders were refused: the legs are exactly as the crash left them.
+    assert legs(kept.runner) == (spot_h, perp_h)
+    assert kept.runner.halt_reason.startswith("liquidation_unfinished")
+    # The touched minute cannot host the booking (no books), so the row is
+    # booked on the first complete minute after it, once.
+    assert fundings(kept) == [(iso(DUE + 1), INSTANT)]
+    assert owed_on_disk(kept) == []
+    # The ledger and Aegis agree after the booking, in the files themselves.
+    ledger_state = kept.runner.position.ledger.state
+    assert kept.runner.risk.state.equity == float(ledger_state.last_equity)
+    ledger_file = json.loads(
+        (kept.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((kept.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(ledger_state.last_equity)
+    assert risk_file["equity"] == float(ledger_state.last_equity)
+    kept.runner.shutdown("still halted")
+
+    again_held = restarted_both_unfillable(tmp_path / "held", held_config, DUE)
+    assert again_held.runner.state is RunnerState.HALT
+    assert again_held.runner.halt_reason.startswith("liquidation_unfinished")
+    assert fundings(again_held) == [(iso(DUE + 1), INSTANT)], "booked twice"
+    assert owed_on_disk(again_held) == []
+    assert again_held.runner.risk.state.equity == float(
+        again_held.runner.position.ledger.state.last_equity
+    ), "Aegis and the ledger disagree on equity after the second start"
+    ledger_file = json.loads(
+        (again_held.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((again_held.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(
+        again_held.runner.position.ledger.state.last_equity
+    )
+    assert risk_file["equity"] == float(again_held.runner.position.ledger.state.last_equity)
+
+    # The last boundary shape: the SPOT leg closed, the perpetual left held on
+    # a minute whose mark is usable. The mirror world already showed that a
+    # closed perpetual leaves no funding to book (the exposure the row is
+    # charged on is gone); here the charged leg is exactly the one still
+    # held, and the row at the instant is owed on it -- so the booking is
+    # due, at the boundary, exactly once, on the first complete minute after
+    # the touched one.
+    mirror = held_over_the_instant(tmp_path / "mirror")
+    spike_mark(mirror, DUE)
+
+    def killed_mirror(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(mirror.runner.position, "emergency_reduce", killed_mirror)
+    with pytest.raises(RuntimeError, match="killed before"):
+        mirror.runner.catch_up()
+    spot_m, perp_m = legs(mirror.runner)
+    assert spot_m != 0 and perp_m != 0
+    assert [entry["held_until_ns"] for entry in owed_on_disk(mirror)] == [INSTANT * 1_000_000]
+    mirror_config = mirror.runner.config
+
+    closed_spot = restarted_perp_unfillable(tmp_path / "mirror", mirror_config, DUE)
+    assert closed_spot.runner.state is RunnerState.HALT
+    # The spot leg closed; the perpetual order was refused and stays held.
+    assert legs(closed_spot.runner) == (0, perp_m)
+    assert closed_spot.runner.halt_reason.startswith("liquidation_unfinished")
+    # The row at the instant is charged on the leg still held: booked once.
+    assert fundings(closed_spot) == [(iso(DUE + 1), INSTANT)]
+    assert owed_on_disk(closed_spot) == []
+    ledger_state = closed_spot.runner.position.ledger.state
+    assert closed_spot.runner.risk.state.equity == float(ledger_state.last_equity)
+    ledger_file = json.loads(
+        (closed_spot.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((closed_spot.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(ledger_state.last_equity)
+    assert risk_file["equity"] == float(ledger_state.last_equity)
+    closed_spot.runner.shutdown("still halted")
+
+    again_mirror = restarted_perp_unfillable(tmp_path / "mirror", mirror_config, DUE)
+    assert again_mirror.runner.state is RunnerState.HALT
+    assert again_mirror.runner.halt_reason.startswith("dispute: asymmetric_close")
+    assert fundings(again_mirror) == [(iso(DUE + 1), INSTANT)], "booked twice"
+    assert owed_on_disk(again_mirror) == []
+    assert again_mirror.runner.risk.state.equity == float(
+        again_mirror.runner.position.ledger.state.last_equity
+    )
+    risk_file = json.loads((again_mirror.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert risk_file["equity"] == float(again_mirror.runner.position.ledger.state.last_equity)
+
+
+def test_a_regressed_perpetual_ledger_refuses_the_halted_start_funding(tmp_path, monkeypatch):
+    """A dispute about the ledger's own fee history is not the recovery's to
+    talk over -- and its refusal comes BEFORE the accrual.
+
+    The interrupted-touch world, with the touched minute's perpetual row
+    unmarkable and the funding row stamped exactly at the instant -- and the
+    perpetual's store damaged across the restart: still readable, still
+    holding the position, but its fee accumulator reset below what the carry
+    ledger already booked against it. The recovery's own reconcile then
+    raises ``perp_ledger_regressed`` -- a dispute that says the LEDGER's fee
+    history disagrees with the store's, which is not the asymmetric close a
+    recovery's own flatten raises and not a finding the funding booking may
+    talk over.
+
+    The refusal is before anything funding-shaped moves: no flow is booked,
+    no instant enters ``settled``, the owed entry stays on disk exactly as a
+    tick's refusal leaves it (RR-4), the journal carries no FUNDING record,
+    and Aegis is told nothing from a ledger whose fee history is in question.
+    The costs the flatten really incurred -- the closed leg's fees, slippage
+    and realised PnL -- are a separate matter and are preserved: the leg did
+    close, and the dispute is about the fee HISTORY, not about the cash that
+    moved. A store lost outright never reaches the question: a fresh executor
+    has adopted no starting position, and the flatten refuses with
+    `NotBootstrapped` before any funding is booked.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark(harness, DUE)
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(harness.runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        harness.runner.catch_up()
+    assert [entry["held_until_ns"] for entry in owed_on_disk(harness)] == [INSTANT * 1_000_000]
+    before = economics(harness.runner)
+    aegis_before = harness.runner.risk.state.equity
+    owed_before = owed_on_disk(harness)
+    config = harness.runner.config
+
+    # The store that backs the perpetual's fee history is damaged across the
+    # restart: readable, bootstrapped, holding the position -- but its fee
+    # accumulator is reset to zero, below what the carry ledger booked against
+    # the old one. The recovery's rejected perpetual order adds no fee to it,
+    # so the regression cannot net out.
+    path = harness.state_dir / "perp_store.json"
+    store = json.loads(path.read_text(encoding="utf-8"))
+    store["ledger"]["trading_fees"] = "0"
+    path.write_text(json.dumps(store), encoding="utf-8")
+
+    again = restarted_unmarkable(tmp_path / "live", config, DUE, offset_ms=0)
+    assert again.runner.state is RunnerState.HALT
+    assert again.runner.halt_reason.startswith(
+        "identity_violation: perp_ledger_regressed"
+    ), "the regressed ledger's dispute was silenced by the recovery"
+    after = economics(again.runner)
+    # The refusal is BEFORE the accrual: nothing funding-shaped moved.
+    assert before["funding_paid"] == 0, "the fixture owes no funding before the restart"
+    assert (
+        after["funding_paid"] == before["funding_paid"]
+    ), "the flow was booked into a regressed ledger anyway"
+    assert after["funding_received"] == before["funding_received"]
+    assert (
+        after["settled"] == before["settled"] == []
+    ), "the instant was marked settled by a refused booking"
+    assert owed_on_disk(again) == owed_before, "the owed entry was resolved anyway"
+    assert fundings(again) == [], "a regressed ledger funded the journal"
+    assert (
+        again.runner.risk.state.equity == aegis_before
+    ), "Aegis was told an equity from a regressed ledger"
+    # The leg that did close still paid its own costs, separately from funding.
+    assert after["fees"] > before["fees"]
+    assert after["slippage"] > before["slippage"]
+    assert after["realised"] != before["realised"]
+    assert again.runner._interrupted_touch() == m(DUE)
+    again.runner.shutdown("still halted")
+
+    later = restarted_unmarkable(tmp_path / "live", config, DUE, offset_ms=0)
+    assert later.runner.state is RunnerState.HALT
+    assert later.runner.halt_reason.startswith("dispute: perp_ledger_regressed")
+    assert fundings(later) == [], "the row was booked twice"
+    assert economics(later.runner) == after
+    assert owed_on_disk(later) == owed_before, "the row is still owed, unresolved"
+
+
+def test_a_regressed_ledger_is_never_told_to_aegis_on_a_partial_close(tmp_path, monkeypatch):
+    """The valued branch of an unfinished recovery, on a ledger whose fee
+    history is in question.
+
+    The touched minute's SPOT row landed without a book and the perpetual's is
+    whole, so the recovery closes the perpetual and leaves the spot held on a
+    minute that CAN price what is left -- the branch that marks and tells
+    Aegis. But the perpetual's store was damaged across the restart: its fee
+    accumulator sits below what the ledger booked against the old one, by
+    more than the close's own fee, so the reconcile refuses to book the
+    close onto the questioned ledger and disputes ``perp_ledger_regressed``.
+
+    A ledger whose reconcile just aborted is not one to draw an equity from:
+    its cash and booked position still describe the pre-close world, so the
+    branch neither marks nor tells Aegis. Both files keep the last reliable
+    valuation -- ``carry_ledger.json``'s ``last_equity`` and ``risk.json``'s
+    ``equity`` -- and the dispute is saved with the ledger, so the second
+    start stops on it before anything can run again. `resolve --ledger`
+    refuses a regressed fee history (it cannot choose between two), so the
+    executed close is NOT promised to the carry ledger: it stays where the
+    dispute says the authority is, in the executor's own accounting, and the
+    carry ledger keeps its refusal. The touch stays unfinished: the reason
+    does not begin ``liquidation_touch``, so `_interrupted_touch` keeps
+    finding it.
+
+    The same regression with BOTH legs closed: the recovery's flatten reaches
+    flat on the touched minute's whole books, but the reconcile aborted on
+    the damaged fee history, so the close the ledger never booked may not be
+    revalued on top of. The legs are flat and the journal may say the flatten
+    completed -- what it may not do is draw an equity from a ledger whose cash
+    still describes the pre-close world: neither file is told a fresh
+    valuation, the dispute is saved for the next start to stop on, and the
+    close stays in the executor's accounting.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark(harness, DUE)
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(harness.runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        harness.runner.catch_up()
+    spot_held, perp_held = legs(harness.runner)
+    assert spot_held != 0 and perp_held != 0
+    before = economics(harness.runner)
+    reliable = before["last_equity"]
+    # The precondition the whole test turns on: before the crash, both files
+    # agree on the last reliable valuation.
+    assert harness.runner.risk.state.equity == float(reliable)
+    perp_realised_before = harness.runner.position.perp.ledger.realised_pnl
+    config = harness.runner.config
+
+    # The perpetual's fee accumulator is damaged below the ledger's booked
+    # accrual by more than the close's own fee, so the regression cannot net
+    # out however the close fills.
+    path = harness.state_dir / "perp_store.json"
+    store = json.loads(path.read_text(encoding="utf-8"))
+    store["ledger"]["trading_fees"] = "-10"
+    path.write_text(json.dumps(store), encoding="utf-8")
+
+    again = restarted_spot_unfillable(tmp_path / "live", config, DUE)
+    assert again.runner.state is RunnerState.HALT
+    after = economics(again.runner)
+    assert legs(again.runner) == (spot_held, 0)
+    # The close really happened and is preserved in the executor's own ledger,
+    # the authority while the carry ledger's fee history is in question -- a
+    # resolve refuses to move it, so this is where it stays.
+    assert again.runner.position.perp.ledger.realised_pnl != perp_realised_before
+    assert after["fees"] == before["fees"], "the questioned ledger booked anyway"
+    # The touch stays unfinished, and its own reason tells that story.
+    assert again.runner.halt_reason.startswith("liquidation_unfinished")
+    assert again.runner._interrupted_touch() == m(DUE)
+    # Neither file is told an equity from the questioned ledger: both keep
+    # the last reliable valuation.
+    ledger_file = json.loads(
+        (again.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((again.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(
+        reliable
+    ), "the questioned ledger was marked with a fresh equity anyway"
+    assert risk_file["equity"] == float(reliable), "Aegis was told a new equity"
+    assert fundings(again) == []
+    # The sweep's own RR-1 cleanup resolved the entry unbooked -- the row is
+    # stamped past the touch's close -- which the accrual guard never blocks.
+    assert owed_on_disk(again) == []
+    again.runner.shutdown("still halted")
+
+    later = restarted_spot_unfillable(tmp_path / "live", config, DUE)
+    assert later.runner.state is RunnerState.HALT
+    assert later.runner.halt_reason.startswith("dispute: perp_ledger_regressed")
+    assert economics(later.runner) == after
+    # The second start stopped on the persisted dispute before anything could
+    # run, so both files still hold the last reliable valuation.
+    ledger_file = json.loads(
+        (later.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((later.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(reliable)
+    assert risk_file["equity"] == float(reliable)
+
+    # The same regression with BOTH legs closed by the recovery: the flatten
+    # reaches flat, but the ledger's reconcile aborted on the damaged fee
+    # history, so the completion may not revalue on top of an unbooked close.
+    both = held_over_the_instant(tmp_path / "both")
+    spike_mark(both, DUE)
+
+    def killed_twice(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(both.runner.position, "emergency_reduce", killed_twice)
+    with pytest.raises(RuntimeError, match="killed before"):
+        both.runner.catch_up()
+    reliable_both = economics(both.runner)["last_equity"]
+    assert both.runner.risk.state.equity == float(reliable_both)
+    perp_realised_pre = both.runner.position.perp.ledger.realised_pnl
+    store = json.loads((both.state_dir / "perp_store.json").read_text(encoding="utf-8"))
+    store["ledger"]["trading_fees"] = "-10"
+    (both.state_dir / "perp_store.json").write_text(json.dumps(store), encoding="utf-8")
+
+    done = restarted_touched(tmp_path / "both", both.runner.config, DUE, PAY, 0)
+    assert done.runner.state is RunnerState.HALT
+    assert legs(done.runner) == (0, 0), "the touched minute's books are whole"
+    # The close really happened and stays in the executor's accounting.
+    assert done.runner.position.perp.ledger.realised_pnl != perp_realised_pre
+    # The dispute is visible to the operator at the first halt: the funding
+    # row at the instant is refused by the regressed ledger and names it.
+    assert done.runner.halt_reason.startswith("identity_violation: perp_ledger_regressed")
+    assert fundings(done) == []
+    assert [entry["instant_ns"] for entry in owed_on_disk(done)] == [
+        INSTANT * 1_000_000
+    ], "the refused row is still owed, unresolved"
+    # Neither file is told an equity drawn from the unbooked close.
+    ledger_file = json.loads(
+        (done.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((done.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(reliable_both)
+    assert risk_file["equity"] == float(reliable_both)
+    done.runner.shutdown("still halted")
+
+    later = restarted_touched(tmp_path / "both", both.runner.config, DUE, PAY, 0)
+    assert later.runner.state is RunnerState.HALT
+    assert later.runner.halt_reason.startswith("dispute: perp_ledger_regressed")
+    ledger_file = json.loads(
+        (later.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((later.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(reliable_both)
+    assert risk_file["equity"] == float(reliable_both)
+    assert fundings(later) == []
+
+    # The same both-closed regression, with the funding row stamped PAST the
+    # touch's close: the sweep's RR-1 cleanup resolves the owed entry unbooked
+    # and no funding problem arises, so the only story the first halt can
+    # tell is the recovery's own -- and a completion claim is not it. The legs
+    # really did reach flat; what failed is the ledger's reconcile, and the
+    # halt must name that dispute rather than declare the liquidation
+    # completed, or the journal's last word on this touch is a claim its own
+    # ledger dispute contradicts.
+    late = held_over_the_instant(tmp_path / "late")
+    spike_mark(late, DUE)
+
+    def killed_late(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(late.runner.position, "emergency_reduce", killed_late)
+    with pytest.raises(RuntimeError, match="killed before"):
+        late.runner.catch_up()
+    reliable_late = economics(late.runner)["last_equity"]
+    assert late.runner.risk.state.equity == float(reliable_late)
+    perp_realised_late = late.runner.position.perp.ledger.realised_pnl
+    store = json.loads((late.state_dir / "perp_store.json").read_text(encoding="utf-8"))
+    store["ledger"]["trading_fees"] = "-10"
+    (late.state_dir / "perp_store.json").write_text(json.dumps(store), encoding="utf-8")
+
+    done = restarted_touched(tmp_path / "late", late.runner.config, DUE, PAY, OFF_SCHEDULE_MS)
+    assert done.runner.state is RunnerState.HALT
+    assert legs(done.runner) == (0, 0)
+    assert done.runner.position.perp.ledger.realised_pnl != perp_realised_late
+    # The RR-1 cleanup resolved the entry unbooked: no funding arises.
+    assert fundings(done) == [] and owed_on_disk(done) == []
+    # The first halt names the ledger's own dispute, not a completion claim.
+    assert done.runner.halt_reason.startswith(
+        "identity_violation: perp_ledger_regressed"
+    ), "the recovery claimed a completion its own ledger dispute contradicts"
+    # The journal's position block states the legs as they actually stand.
+    halt = [r for r in done.records() if r["kind"] == "HALT"][-1]
+    assert halt["position_after"]["spot_qty"] == "0"
+    assert halt["position_after"]["perp_qty"] == "0"
+    # Both files keep the last reliable valuation.
+    ledger_file = json.loads(
+        (done.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((done.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(reliable_late)
+    assert risk_file["equity"] == float(reliable_late)
+    done.runner.shutdown("still halted")
+
+    later = restarted_touched(tmp_path / "late", late.runner.config, DUE, PAY, OFF_SCHEDULE_MS)
+    assert later.runner.state is RunnerState.HALT
+    # The persisted dispute stops the second start before the recovery can
+    # run again: nothing re-executed, nothing accrued.
+    assert later.runner.halt_reason.startswith("dispute: perp_ledger_regressed")
+    assert legs(later.runner) == (0, 0)
+    assert fundings(later) == []
+    ledger_file = json.loads(
+        (later.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((later.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(reliable_late)
+    assert risk_file["equity"] == float(reliable_late)
+
+    # The healthy counterpart: the same both-closed world with no damage, so
+    # the reconcile books the close and the recovery completes it exactly as
+    # the uninterrupted run would -- the completion claim stays.
+    healthy = held_over_the_instant(tmp_path / "healthy")
+    spike_mark(healthy, DUE)
+
+    def killed_healthy(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(healthy.runner.position, "emergency_reduce", killed_healthy)
+    with pytest.raises(RuntimeError, match="killed before"):
+        healthy.runner.catch_up()
+
+    done = restarted_touched(
+        tmp_path / "healthy", healthy.runner.config, DUE, PAY, OFF_SCHEDULE_MS
+    )
+    assert done.runner.state is RunnerState.HALT
+    assert legs(done.runner) == (0, 0)
+    assert done.runner.halt_reason.startswith("liquidation_touch: ")
+    assert "completed after a restart" in done.runner.halt_reason
+
+
 @pytest.mark.parametrize(
     ("offset_ms", "booked"),
     [(OFF_SCHEDULE_MS, []), (0, [(iso(DUE), INSTANT)])],
@@ -2067,3 +2837,115 @@ def test_a_day_that_stays_unreadable_is_still_refused(tmp_path):
     assert runner.state is RunnerState.HALT
     assert "has not changed since it last failed" in runner.halt_reason
     assert [o.kind.value for o in second] == ["HALT"]
+
+
+# =========================================================================== #
+# P1: the touch decision's equity is computed, never marked
+# =========================================================================== #
+def test_a_touch_decided_on_a_newly_priced_equity_marks_nothing_itself(tmp_path, monkeypatch):
+    """P1-1. The mark CLOSE of the touched minute is the price the equity is
+    valued at, and the fixture moves it far from every mark before it, so the
+    equity section 6.7's check computes on that minute is nothing like the last
+    equity the ledger saved. The touch is decided on the computed equity
+    exactly as before -- the decision prices the minute, it does not mark it.
+
+    The process dies between the touch's record and its flatten. What each
+    file then holds is the item:
+
+    * ``carry_ledger.json`` keeps the last equity a complete minute genuinely
+      valued, and the worst equity that history already held -- not a
+      valuation the interrupted flatten never confirmed;
+    * ``risk.json`` holds the same number, so the two files agree and no
+      restart raises an equity dispute out of a mark the ledger was never
+      entitled to persist;
+    * the funding_owed bound is on disk before the HALT that never came, so
+      the recovery that follows resolves it under the touch's own bound (RR-1).
+
+    The next two starts run the already-reproduced recovery: the touched
+    minute's perpetual row lands without its book and its mark, so the spot
+    leg alone closes and the recovery halts unfinished. The spot close's costs
+    are booked once and stay booked once, the HALT's ``ledger_effect`` quotes
+    the equity the ledger genuinely holds, and the second start stops on the
+    recovery's own persisted dispute before anything can run or book again.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark_close(harness, DUE)
+    runner = harness.runner
+    state = runner.cursor.state_for(m(DUE), now_ns=runner.clock.now_ns)
+    computed = runner.position.equity_at(state)
+    saved = runner.position.ledger.state.last_equity
+    worst = runner.position.ledger.state.worst_equity
+    assert computed != saved, "the fixture must make the minute's equity its own"
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        runner.catch_up()
+    assert [r["kind"] for r in harness.records() if r["kind"] == "LIQUIDATION_TOUCH"]
+    assert [entry["held_until_ns"] for entry in owed_on_disk(harness)] == [
+        INSTANT * 1_000_000
+    ], "the funding_owed bound was not saved before the flatten"
+    ledger_file = json.loads(
+        (harness.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((harness.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(saved)
+    assert ledger_file["worst_equity"] == str(worst)
+    assert risk_file["equity"] == float(saved)
+    config = runner.config
+
+    again = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert again.runner.state is RunnerState.HALT
+    assert again.runner.halt_reason.startswith("liquidation_unfinished")
+    after = economics(again.runner)
+    assert legs(again.runner)[1] != 0, "the recovery flattened the leg it could not price"
+    assert after["fees"] > 0 and after["slippage"] > 0, "the spot close lost its costs"
+    assert after["last_equity"] == saved, "a valuation was marked on a refused minute"
+    halt = [r for r in again.records() if r["kind"] == "HALT"][-1]
+    assert halt["ledger_effect"]["equity"] == str(saved)
+    assert again.runner.risk.state.equity == float(saved)
+    selectors = [selector for selector, _what in again.runner.standing_disputes()]
+    assert "--equity" not in selectors, "a mark the ledger never confirmed became a dispute"
+    assert fundings(again) == [] and owed_on_disk(again) == []
+    again.runner.shutdown("still halted")
+
+    later = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert later.runner.state is RunnerState.HALT
+    assert later.runner.halt_reason.startswith("dispute: asymmetric_close")
+    assert economics(later.runner) == after, "the second start charged the spot close twice"
+    assert fundings(later) == []
+    assert later.runner._interrupted_touch() == m(DUE)
+
+
+def test_a_touch_refused_on_identity_disputes_and_marks_no_equity(tmp_path):
+    """P1-1's kept branch. The identity check runs before the touch decision
+    exactly as `mark_to_market` ran it, and its refusal still moves the
+    position to DISPUTED and still halts ``identity_violation`` with the
+    finding saved. What changes is the equity alone: the refused check marks
+    nothing, so the save persists the finding and the ledger's own valuation
+    stays the next sound minute's to make."""
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark_close(harness, DUE)
+    runner = harness.runner
+    ledger = runner.position.ledger
+    # An entry basis the legs' own entries cannot produce: the running
+    # identity's residual, not any minute's price, is what must refuse here.
+    ledger.state.entry_basis = ledger.state.entry_basis + Decimal(1000)
+    state = runner.cursor.state_for(m(DUE), now_ns=runner.clock.now_ns)
+    before = ledger.state.last_equity
+
+    outcome = runner._liquidation_check(m(DUE), state)
+
+    assert outcome is not None and outcome.kind is RecordKind.HALT
+    assert outcome.detail.startswith("identity_violation")
+    assert runner.position.state is HedgeState.DISPUTED
+    assert str(ledger.disputed).startswith("identity_violation")
+    assert ledger.state.last_equity == before, "the refused check marked an equity"
+    # The finding is on disk, not only in memory.
+    ledger_file = json.loads(
+        (harness.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    assert ledger_file["last_equity"] == str(before)
+    assert str(ledger_file["disputed"]).startswith("identity_violation")
