@@ -48,7 +48,7 @@ from chimera import metrics
 from chimera.carry.hedge import HedgeState
 from chimera.demo.decision_log import iso_minute
 from chimera.demo.fixtures import MinuteShape
-from chimera.demo.runner import RunnerState
+from chimera.demo.runner import RecordKind, RunnerState
 from chimera.recorder.contract import load_recorder_contract
 from chimera.recorder.events import (
     NS_PER_MILLISECOND,
@@ -836,6 +836,18 @@ def spike_mark(harness, index: int) -> None:
     path = harness.feed.normalizer.parquet_path("um", DAY)
     frame = pd.read_parquet(path)
     frame.loc[frame["minute_open_ms"] == m(index), "mark_high"] = 1_000_000_000.0
+    frame.to_parquet(path, index=False)
+
+
+def spike_mark_close(harness, index: int) -> None:
+    """The recorded mark CLOSE of minute ``index``, far past every mark before
+    it. The close is the price the equity is valued at (R1-l), so the equity
+    section 6.7's check computes on this minute is nothing like the last equity
+    the ledger saved -- while the mark HIGH, the price the threshold is
+    measured against, is the minute's own and already past the level."""
+    path = harness.feed.normalizer.parquet_path("um", DAY)
+    frame = pd.read_parquet(path)
+    frame.loc[frame["minute_open_ms"] == m(index), "mark_close"] = 1_000_000_000.0
     frame.to_parquet(path, index=False)
 
 
@@ -2825,3 +2837,117 @@ def test_a_day_that_stays_unreadable_is_still_refused(tmp_path):
     assert runner.state is RunnerState.HALT
     assert "has not changed since it last failed" in runner.halt_reason
     assert [o.kind.value for o in second] == ["HALT"]
+
+
+# =========================================================================== #
+# P1: the touch decision's equity is computed, never marked
+# =========================================================================== #
+def test_a_touch_decided_on_a_newly_priced_equity_marks_nothing_itself(
+    tmp_path, monkeypatch
+):
+    """P1-1. The mark CLOSE of the touched minute is the price the equity is
+    valued at, and the fixture moves it far from every mark before it, so the
+    equity section 6.7's check computes on that minute is nothing like the last
+    equity the ledger saved. The touch is decided on the computed equity
+    exactly as before -- the decision prices the minute, it does not mark it.
+
+    The process dies between the touch's record and its flatten. What each
+    file then holds is the item:
+
+    * ``carry_ledger.json`` keeps the last equity a complete minute genuinely
+      valued, and the worst equity that history already held -- not a
+      valuation the interrupted flatten never confirmed;
+    * ``risk.json`` holds the same number, so the two files agree and no
+      restart raises an equity dispute out of a mark the ledger was never
+      entitled to persist;
+    * the funding_owed bound is on disk before the HALT that never came, so
+      the recovery that follows resolves it under the touch's own bound (RR-1).
+
+    The next two starts run the already-reproduced recovery: the touched
+    minute's perpetual row lands without its book and its mark, so the spot
+    leg alone closes and the recovery halts unfinished. The spot close's costs
+    are booked once and stay booked once, the HALT's ``ledger_effect`` quotes
+    the equity the ledger genuinely holds, and the second start stops on the
+    recovery's own persisted dispute before anything can run or book again.
+    """
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark_close(harness, DUE)
+    runner = harness.runner
+    state = runner.cursor.state_for(m(DUE), now_ns=runner.clock.now_ns)
+    computed = runner.position.equity_at(state)
+    saved = runner.position.ledger.state.last_equity
+    worst = runner.position.ledger.state.worst_equity
+    assert computed != saved, "the fixture must make the minute's equity its own"
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        runner.catch_up()
+    assert [r["kind"] for r in harness.records() if r["kind"] == "LIQUIDATION_TOUCH"]
+    assert [
+        entry["held_until_ns"] for entry in owed_on_disk(harness)
+    ] == [INSTANT * 1_000_000], "the funding_owed bound was not saved before the flatten"
+    ledger_file = json.loads(
+        (harness.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    risk_file = json.loads((harness.state_dir / "risk.json").read_text(encoding="utf-8"))
+    assert ledger_file["last_equity"] == str(saved)
+    assert ledger_file["worst_equity"] == str(worst)
+    assert risk_file["equity"] == float(saved)
+    config = runner.config
+
+    again = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert again.runner.state is RunnerState.HALT
+    assert again.runner.halt_reason.startswith("liquidation_unfinished")
+    after = economics(again.runner)
+    assert legs(again.runner)[1] != 0, "the recovery flattened the leg it could not price"
+    assert after["fees"] > 0 and after["slippage"] > 0, "the spot close lost its costs"
+    assert after["last_equity"] == saved, "a valuation was marked on a refused minute"
+    halt = [r for r in again.records() if r["kind"] == "HALT"][-1]
+    assert halt["ledger_effect"]["equity"] == str(saved)
+    assert again.runner.risk.state.equity == float(saved)
+    selectors = [selector for selector, _what in again.runner.standing_disputes()]
+    assert "--equity" not in selectors, "a mark the ledger never confirmed became a dispute"
+    assert fundings(again) == [] and owed_on_disk(again) == []
+    again.runner.shutdown("still halted")
+
+    later = restarted_unmarkable(tmp_path / "live", config, DUE)
+    assert later.runner.state is RunnerState.HALT
+    assert later.runner.halt_reason.startswith("dispute: asymmetric_close")
+    assert economics(later.runner) == after, "the second start charged the spot close twice"
+    assert fundings(later) == []
+    assert later.runner._interrupted_touch() == m(DUE)
+
+
+def test_a_touch_refused_on_identity_disputes_and_marks_no_equity(tmp_path):
+    """P1-1's kept branch. The identity check runs before the touch decision
+    exactly as `mark_to_market` ran it, and its refusal still moves the
+    position to DISPUTED and still halts ``identity_violation`` with the
+    finding saved. What changes is the equity alone: the refused check marks
+    nothing, so the save persists the finding and the ledger's own valuation
+    stays the next sound minute's to make."""
+    harness = held_over_the_instant(tmp_path / "live")
+    spike_mark_close(harness, DUE)
+    runner = harness.runner
+    ledger = runner.position.ledger
+    # An entry basis the legs' own entries cannot produce: the running
+    # identity's residual, not any minute's price, is what must refuse here.
+    ledger.state.entry_basis = ledger.state.entry_basis + Decimal(1000)
+    state = runner.cursor.state_for(m(DUE), now_ns=runner.clock.now_ns)
+    before = ledger.state.last_equity
+
+    outcome = runner._liquidation_check(m(DUE), state)
+
+    assert outcome is not None and outcome.kind is RecordKind.HALT
+    assert outcome.detail.startswith("identity_violation")
+    assert runner.position.state is HedgeState.DISPUTED
+    assert str(ledger.disputed).startswith("identity_violation")
+    assert ledger.state.last_equity == before, "the refused check marked an equity"
+    # The finding is on disk, not only in memory.
+    ledger_file = json.loads(
+        (harness.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    assert ledger_file["last_equity"] == str(before)
+    assert str(ledger_file["disputed"]).startswith("identity_violation")

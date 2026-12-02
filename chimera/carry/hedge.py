@@ -1265,6 +1265,34 @@ class HedgedPosition:
             + self._perp_pnl(state)
         )
 
+    def touch_equity(self, state: CarryMarketState) -> Decimal:
+        """The equity section 6.7's touch is decided on, and the identity at
+        that minute, marking no equity.
+
+        The decision's two halves, without `mark_to_market`'s mark. The equity
+        is :meth:`equity_at`'s -- the same number `mark_to_market` would mark,
+        by construction -- and the running identity is
+        :meth:`CarryLedger.check_identity`'s, with the same propagation to
+        DISPUTED `mark_to_market` performs, so a violation refuses the minute
+        with the position disputed exactly as the marking path did. What is
+        deliberately absent is the mark itself: `CarryLedger.mark` moves
+        `last_equity` and `worst_equity`, and a touch that has only been
+        DECIDED has not earned a valuation. The flatten that follows the touch
+        re-marks the minute and tells Aegis, so an uninterrupted touch path
+        ends where it always ended; a crash between the touch's record and its
+        flatten is what the absence is for -- the ledger on disk keeps the last
+        equity a complete minute genuinely valued, `risk.json` still holds the
+        same number, and the restart raises no equity dispute out of a mark the
+        interrupted flatten never confirmed.
+        """
+        equity = self.equity_at(state)
+        self.ledger.check_identity(
+            spot_close=state.spot_close, perp_close=state.perp_close
+        )
+        if self.ledger.disputed is not None and self.state is not HedgeState.DISPUTED:
+            self.dispute(self.ledger.disputed)
+        return equity
+
     def _perp_pnl(self, state: CarryMarketState) -> Decimal:
         return self._perp_valuation(state)[0]
 

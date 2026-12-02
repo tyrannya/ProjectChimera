@@ -2999,9 +2999,10 @@ class DemoRunner:
 
         Evaluated while HEDGED or PARTIAL and not otherwise: a flat position has
         nothing to liquidate, and section 6.7 names those two states. The
-        equity is the carry ledger's current one, which is why funding is booked
-        first -- 6.7 exists for funding-driven equity erosion, and a check run
-        against yesterday's equity would be checking the wrong number.
+        equity is this minute's own, computed at the minute's mark and marking
+        nothing, which is why funding is booked first -- 6.7 exists for
+        funding-driven equity erosion, and a check run against yesterday's
+        equity would be checking the wrong number.
 
         Order, and it is the order a crash may interrupt at any point:
 
@@ -3033,22 +3034,28 @@ class DemoRunner:
             # infinity) is refused here rather than raised from the mark below.
             return self._touch_halt(minute_ms, "liquidation_unknown: the minute has no mark")
 
-        # Marked HERE, so the two sides of section 6.7's
+        # P1: computed HERE, marked NOWHERE, so the two sides of section 6.7's
         # `equity < Q * mark_high * maintenance_margin_rate` describe the same
-        # minute. Reading the ledger's `last_equity` alone compared an equity
-        # marked at the PREVIOUS tick against this minute's mark -- a
-        # sixty-second lag on exactly the quantity section 6.7 exists to watch
-        # erode.
-        mark = self.position.mark_to_market(state)
+        # minute -- reading the ledger's `last_equity` alone compared an equity
+        # marked at the PREVIOUS tick against this minute's mark, a sixty-second
+        # lag on exactly the quantity section 6.7 exists to watch erode --
+        # without the decision moving `last_equity` or `worst_equity`. The
+        # identity runs with it, so a violation still refuses the minute with
+        # the position DISPUTED, and a touch that has only been decided has
+        # not earned a valuation: the flatten below re-marks the minute and
+        # tells Aegis, and a crash between this record and that flatten leaves
+        # the ledger and Aegis agreeing on the last equity genuinely valued
+        # rather than a mark nothing confirmed.
+        equity = self.position.touch_equity(state)
         if self.position.state is HedgeState.DISPUTED:
-            # Same ordering as the execution and funding branches: the mark and
-            # the dispute are ledger mutations, and `_touch_halt` terminates the
-            # minute, so without this the finding lived only in memory.
+            # Same ordering as the execution and funding branches: the dispute
+            # is a ledger mutation and `_touch_halt` terminates the minute, so
+            # without this the finding lived only in memory. No equity was
+            # marked, so the save persists the finding alone.
             self._save_ledger()
             return self._touch_halt(
                 minute_ms, f"identity_violation: {self.position.ledger.disputed}"
             )
-        equity = mark.equity
         try:
             touched = self.position.liquidation_touched(state, equity=Decimal(equity))
         except Exception as exc:

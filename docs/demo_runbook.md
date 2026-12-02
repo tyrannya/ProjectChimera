@@ -676,7 +676,15 @@ fee history itself is disputed: a `*_ledger_regressed` leaves the executed
 close in the executor's own accounting -- the carry ledger refuses it
 whether one leg closed or both, and `resolve --ledger` refuses to choose
 between two fee histories -- and both files keep the last equity genuinely
-valued. Even when both legs reached flat, the first halt then names the
+valued. The reconcile books each leg's own costs as it reaches it, so the
+sound leg's fees, slippage and realised PnL may already sit on the carry
+ledger by the time the other leg's regression is discovered: that is a
+half-booked close, not an inconsistency, and it is the expected state. The
+regressed leg's refusal also skips the position restatement, so the ledger
+holds the pre-close levels beside the sound leg's booked costs, and the
+dispute names the leg whose history is in question; nothing already booked
+is unbooked, and no valuation is taken on top of either file. Even when
+both legs reached flat, the first halt then names the
 ledger's dispute rather than claiming the completion: the record's
 `position_after` states the flat legs, and the touch's own sequence stays
 open in the journal. A dispute that survives the recovery -- the asymmetric
