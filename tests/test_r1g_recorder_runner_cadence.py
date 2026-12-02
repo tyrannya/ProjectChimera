@@ -2842,9 +2842,7 @@ def test_a_day_that_stays_unreadable_is_still_refused(tmp_path):
 # =========================================================================== #
 # P1: the touch decision's equity is computed, never marked
 # =========================================================================== #
-def test_a_touch_decided_on_a_newly_priced_equity_marks_nothing_itself(
-    tmp_path, monkeypatch
-):
+def test_a_touch_decided_on_a_newly_priced_equity_marks_nothing_itself(tmp_path, monkeypatch):
     """P1-1. The mark CLOSE of the touched minute is the price the equity is
     valued at, and the fixture moves it far from every mark before it, so the
     equity section 6.7's check computes on that minute is nothing like the last
@@ -2886,9 +2884,9 @@ def test_a_touch_decided_on_a_newly_priced_equity_marks_nothing_itself(
     with pytest.raises(RuntimeError, match="killed before"):
         runner.catch_up()
     assert [r["kind"] for r in harness.records() if r["kind"] == "LIQUIDATION_TOUCH"]
-    assert [
-        entry["held_until_ns"] for entry in owed_on_disk(harness)
-    ] == [INSTANT * 1_000_000], "the funding_owed bound was not saved before the flatten"
+    assert [entry["held_until_ns"] for entry in owed_on_disk(harness)] == [
+        INSTANT * 1_000_000
+    ], "the funding_owed bound was not saved before the flatten"
     ledger_file = json.loads(
         (harness.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
     )

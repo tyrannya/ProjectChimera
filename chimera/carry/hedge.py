@@ -1286,9 +1286,7 @@ class HedgedPosition:
         interrupted flatten never confirmed.
         """
         equity = self.equity_at(state)
-        self.ledger.check_identity(
-            spot_close=state.spot_close, perp_close=state.perp_close
-        )
+        self.ledger.check_identity(spot_close=state.spot_close, perp_close=state.perp_close)
         if self.ledger.disputed is not None and self.state is not HedgeState.DISPUTED:
             self.dispute(self.ledger.disputed)
         return equity
