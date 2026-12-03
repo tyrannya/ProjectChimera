@@ -533,3 +533,35 @@ def test_a_settlement_without_evidence_on_an_older_ledger_is_refused(tmp_path, m
     assert len(funding_block(third.records())) == 0, "a record was invented for a /3 ledger"
     settled = json.loads(ledger_path.read_text(encoding="utf-8"))["settled"]
     assert settled, "the booking itself is untouched by the refusal"
+
+
+def test_the_daily_report_of_a_re_evidenced_campaign_is_the_controls(tmp_path, monkeypatch):
+    """Finding C, executably. The re-evidenced record's day is its own
+    ``minute``'s day, and the day's funding split -- paid, received,
+    settlement count, cumulative close, and the record count -- is exactly the
+    uninterrupted control's: the recovery adds the evidence the crash lost,
+    and moves no money the report can see."""
+    from chimera.demo.reports import daily_report
+
+    flattened_under_the_switch(tmp_path / "live")
+    twin_of(tmp_path / "live", tmp_path / "control")
+    control = switch_world(tmp_path / "control")
+    assert control.runner.start() is RunnerState.HALT
+    reference = daily_report(tmp_path / "control" / "state", DAY)["funding"]
+
+    again = switch_world(tmp_path / "live")
+    disarm = arm(monkeypatch, again.runner, "after_update_equity", die_at_call=1)
+    with pytest.raises(Killed):
+        again.runner.start()
+    disarm()
+
+    third = switch_world(tmp_path / "live")
+    third.runner.start()
+    recovered = daily_report(tmp_path / "live" / "state", DAY)["funding"]
+    assert recovered["paid"] == reference["paid"], "the paid split moved"
+    assert recovered["received"] == reference["received"], "the received split moved"
+    assert recovered["settlement_minutes"] == reference["settlement_minutes"]
+    assert recovered["net"] == reference["net"], "the day's net funding moved"
+    assert (
+        recovered["records_of_kind_FUNDING"] == reference["records_of_kind_FUNDING"]
+    ), "the re-evidenced record is the day's one FUNDING record, no more"
