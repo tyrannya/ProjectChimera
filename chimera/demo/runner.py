@@ -784,6 +784,22 @@ class DemoRunner:
         problem = self.self_check(allow_dirty=allow_dirty)
         if problem is not None:
             self._self_check_problem = problem
+            # P1 #2: the one SELF_CHECK finding the recovery may still run
+            # under is the persisted asymmetric close -- the same one the
+            # halted start's booking was admitted under, and the one the
+            # principal crash scenario leaves standing beside a booked
+            # settlement whose record never landed. A process death inside
+            # that booking persists this dispute with its own saves, so
+            # returning here as every other finding does would leave the
+            # settlement's evidence unwritten for as long as the dispute
+            # stands -- and `resume` refuses a dispute, so nothing else would
+            # ever write it. The re-evidence step is fail-closed itself: it
+            # writes nothing it cannot verify, and its refusal halts with the
+            # reason. Every OTHER finding returns exactly as before.
+            if str(problem).startswith("dispute: asymmetric_close"):
+                recovery_problem = self._re_evidence_funding()
+                if recovery_problem is not None:
+                    return self._halt(recovery_problem)
             return self._halt(problem)
 
         self._enter(RunnerState.RECOVER)
@@ -817,6 +833,16 @@ class DemoRunner:
         if self._emergency.needs_attention:
             self._write_emergency_recovery()
             return self._halt(f"persistence_failure: {self._emergency.summary()}")
+        # P1 #2: the funding evidence a process death may have left standing
+        # -- a settlement booked on the carry ledger whose FUNDING record the
+        # log does not hold. BEFORE the resync and the interrupted-touch
+        # recovery below, because both of those may book MORE funding, and the
+        # ledger's serialization guard refuses a second settlement under a
+        # standing slot: the standing one is recovered first. The step is
+        # idempotent and refuses everything it cannot verify.
+        recovery_problem = self._re_evidence_funding()
+        if recovery_problem is not None:
+            return self._halt(recovery_problem)
         # R1-i: Aegis counts what the stores hold, whatever a crash left.
         self._resync_exposure()
         # R1-i: a liquidation flatten the last process began and did not finish.
@@ -960,6 +986,335 @@ class DemoRunner:
                         return problem
                     break
         return None
+
+    # ------------------------------------------------------------------
+    # P1 #2: the funding record a process death may have left unwritten
+    # ------------------------------------------------------------------
+    def _re_evidence_funding(self) -> str | None:
+        """Complete the FUNDING record a process death left unwritten, or say why.
+
+        A death between the booked ledger's save and the record's append
+        leaves a settlement economically booked, counted by Aegis, and
+        recorded NOWHERE -- the rate, mark, notional and side existed only in
+        the record that never landed, and the booking's own save destroyed the
+        guard and the owed entry that said the instant was mid-flight. The
+        version 4 evidence slot is what survives that window, and this step is
+        what turns it back into the journal's own record.
+
+        The slot is believed only against three independent sources, each
+        checked before anything is written:
+
+        * the recorder's own settlement row -- the id, symbol, rate and mark
+          the slot names must be the row's, re-read now;
+        * the booked minute's own recorded digests -- the parquet the slot was
+          booked against must be the parquet that is there now;
+        * the ledger's own per-side totals -- the flow recomputed from the
+          slot's inputs (amendment A10's table, written once in
+          ``chimera.futures.accounting``) must be exactly the movement
+          between the log's last FUNDING record's totals and the ledger's.
+
+        And Aegis's accounting is proved, not assumed: the slot carries the
+        guard as it stood before the settlement, and the live guard must be
+        that prior carried through the real note -- ``counted`` -- or unmoved
+        by it (a zero-rate settlement). A guard that reads as if the
+        settlement was never noted is a contradiction the production order
+        cannot produce -- the note persists BEFORE the ledger's booking save
+        -- and is refused with both states named rather than re-noted: a
+        double note is a fabricated guard, whatever the file looks like.
+
+        Nothing is invented on any refusal: the halt names what was checked
+        and what was found, the bytes on disk are left exactly as they were,
+        and the slot stands for the next start to try again with better files.
+
+        **States, and what each may do.** The slot's instant is:
+
+        * in the log's FUNDING records -- the record is committed and only the
+          slot's retirement lagged; the slot is cleared and nothing else is
+          written;
+        * not on this ledger and not on the executor -- a pre-booking death
+          left a dangling intent; it is forgotten, and the owed entry still
+          on disk is what the next booking works from;
+        * on the executor and not this ledger -- the torn window, and
+          ``resolve --ledger funding_booking_torn`` owns it; the slot is LEFT
+          as the evidence that resolve's completion is re-evidenced from;
+        * booked here with no record -- the re-evidence itself.
+
+        A ledger with NO slot (written before version 4, or a hand-edited
+        one) may not re-evidence anything: a settled instant with neither a
+        record nor a resolution in the log is named as unrecoverable --
+        ``funding_record_unrecoverable`` -- because writing its record would
+        mean inventing its inputs. The one exemption is the valid legacy
+        resolution: a settled instant whose ``funding_booking_torn``
+        completion the log already holds was re-booked by the operator path
+        this build documents, and stands as it is.
+        """
+        ledger = self.position.ledger
+        slot = ledger.state.funding_evidence
+        if slot is None:
+            return self._unrecorded_settlement_complaint()
+        instant_ns = int(slot["instant_ns"])
+        # A sealed Aegis adjudicates first: its state file is the thing in
+        # question, and no record this step would write may restate a hash
+        # nothing vouches for. The seal is the fail-closed verdict, kept.
+        if self.risk.continuity_disputed:
+            return None
+        # A persistence-failure trace the operator has not acknowledged stops
+        # the start just below this step's main-flow call site; on the
+        # pre-halt site the gate is never reached, so the guard is duplicated.
+        if self._emergency.needs_attention:
+            return None
+        if not self._ledger_may_speak():
+            return (
+                "funding_evidence_unverifiable: the carry ledger's own state is in "
+                f"question ({self._ledger_state_complaint()}), so its evidence slot "
+                "may not be written into the journal"
+            )
+        if self._log_holds_funding(instant_ns):
+            # The record is committed; only the slot's retirement lagged.
+            if ledger.clear_funding_evidence(instant_ns):
+                self._save_ledger()
+            return None
+        if instant_ns not in ledger.state.settled:
+            if instant_ns in self.position.booked_settlement_instants():
+                return None  # the torn window; the resolve owns it
+            # A pre-booking death: the intent never reached the executor, and
+            # the owed entry on disk is still the record of what is owed.
+            if ledger.clear_funding_evidence(instant_ns):
+                self._save_ledger()
+            return None
+
+        # Booked here, no record: re-evidence. The recorder's own row first.
+        row = self._settlement_row(instant_ns)
+        if row is None:
+            return (
+                "funding_evidence_unverifiable: the ledger holds evidence for the "
+                f"settlement at {instant_ns} and the recorder holds no row for it, so "
+                "the record's own inputs cannot be verified"
+            )
+        venue_symbol = _venue_symbol(self.contract)
+        try:
+            settlement = settlement_from_row(
+                row,
+                position_symbol=self.position.config.perp_symbol,
+                venue_symbol=venue_symbol,
+            )
+        except Exception as exc:
+            return f"funding_evidence_unverifiable: the settlement row does not read ({exc})"
+        for field_name, got in (
+            ("settlement_id", str(settlement.settlement_id)),
+            ("symbol", str(settlement.symbol)),
+            ("rate", str(settlement.rate)),
+            ("mark_price", str(settlement.mark_price)),
+        ):
+            if str(slot[field_name]) != got:
+                return (
+                    "funding_evidence_unverifiable: the evidence slot's "
+                    f"{field_name} ({slot[field_name]}) is not the recorder row's "
+                    f"({got}); the row was not the one the settlement was booked from"
+                )
+        # The booked minute's own digests, re-read from the recorded files.
+        try:
+            state = self.cursor.state_for(
+                int(slot["booked_minute_ms"]), now_ns=self.clock.now_ns
+            )
+        except FeedNotReady as exc:
+            return f"funding_evidence_unverifiable: the booked minute cannot be read ({exc})"
+        except Exception as exc:
+            return f"funding_evidence_unverifiable: the booked minute cannot be read ({exc})"
+        if not state.complete:
+            return (
+                "funding_evidence_unverifiable: the minute the settlement was booked "
+                "in is no longer complete on the recorded files"
+            )
+        for field_name, got in (
+            ("um_minute_digest", str(state.perp_digest)),
+            ("spot_minute_digest", str(state.spot_digest)),
+            ("inputs_hash", _prefixed(_inputs_hash(state))),
+        ):
+            if str(slot[field_name]) != got:
+                return (
+                    "funding_evidence_unverifiable: the recorded minute's "
+                    f"{field_name} is not the one the settlement was booked against; "
+                    "the recorded files have changed since the booking"
+                )
+        # The flow, recomputed from the slot's inputs (amendment A10's sign
+        # table: cash_flow = -sign(side) * notional * rate) and cross-checked
+        # against the ledger's own per-side movement since the log's last
+        # FUNDING record. The serialization guard guarantees no other
+        # settlement can have booked under a standing slot, so the movement
+        # isolates exactly this one.
+        quantity = Decimal(str(slot["quantity"]))
+        sign = 1 if slot["side"] == "LONG" else -1
+        flow = (
+            -Decimal(sign)
+            * (quantity * Decimal(str(slot["mark_price"])))
+            * Decimal(str(slot["rate"]))
+        )
+        anchor_paid, anchor_received = self._last_funding_totals()
+        paid = ledger.state.funding_paid - anchor_paid
+        received = ledger.state.funding_received - anchor_received
+        if (paid, received) != (
+            -flow if flow < ZERO else ZERO,
+            flow if flow > ZERO else ZERO,
+        ):
+            return (
+                "funding_evidence_unverifiable: the flow recomputed from the evidence "
+                f"slot ({flow}) is not the movement the ledger holds since its last "
+                f"FUNDING record (paid {paid}, received {received}); the booking this "
+                "slot names is not the booking the ledger made"
+            )
+        # Aegis's accounting, proved from the slot's recorded prior.
+        prior = (int(slot["funding_adverse_streak"]), bool(slot["funding_halt"]))
+        replay = RiskEngine(
+            self.risk.limits,
+            clock=no_authoritative_time,
+            check_kill_switch_at_construction=False,
+        )
+        replay.state = RiskState.from_dict(
+            {
+                **self.risk.snapshot(),
+                "funding_adverse_streak": prior[0],
+                "funding_halt": prior[1],
+            }
+        )
+        replay.note_funding_settlement(
+            self.position.config.perp_symbol,
+            PositionSide(str(slot["side"])),
+            float(Decimal(str(slot["rate"]))),
+        )
+        after = (replay.state.funding_adverse_streak, replay.state.funding_halt)
+        live = (self.risk.state.funding_adverse_streak, self.risk.state.funding_halt)
+        if live not in (prior, after):
+            return (
+                "funding_evidence_unverifiable: Aegis's funding guard "
+                f"({live[0]} paid, halted={live[1]}) is neither the guard the evidence "
+                f"slot recorded before the settlement ({prior[0]}, {prior[1]}) nor that "
+                "guard carried through this one settlement; the accounting cannot be "
+                "proved either way, so the record is not written"
+            )
+        if live == prior and after != prior:
+            return (
+                "funding_evidence_unverifiable: Aegis's funding guard reads as if the "
+                "settlement was never noted, which the production order cannot leave "
+                "-- the note persists before the ledger's booking save. The file "
+                "contradicts the code's own invariant, and re-noting would fabricate "
+                "an accounting the files do not support"
+            )
+        # The record itself: the payload the uninterrupted run would have
+        # written, with the one difference the recovery cannot hide -- its
+        # `runner_now_ns` is this start's, not the dead process's. Everything
+        # the record is EVIDENCE for -- the inputs, the settlement, the
+        # per-settlement economics -- comes from the slot and the row, both
+        # verified above; the `ledger_effect` and `position_after` blocks
+        # describe the files as they are now, which is their contract on every
+        # record; the `risk` block restates the hash the file holds, which is
+        # what closes the deferred R1-c finding beside this one.
+        equity = ledger.state.last_equity
+        if equity is None:
+            return (
+                "funding_evidence_unverifiable: the ledger holds a booked settlement "
+                "and no equity it ever valued, so the record's ledger_effect has "
+                "nothing truthful to quote"
+            )
+        from types import SimpleNamespace
+
+        payload = self._funding_payload(
+            state,
+            settlement,
+            flow,
+            SimpleNamespace(equity=equity),
+            row,
+            SimpleNamespace(quantity=quantity, side=PositionSide(str(slot["side"]))),
+        )
+        minute_ns = int(slot["booked_minute_ms"]) * _MS_TO_NS
+        self._append(RecordKind.FUNDING, minute_ns, payload)
+        # Retire the slot in the save AFTER the record: a death between the two
+        # leaves the next start to find the record and clear the slot, writing
+        # nothing else.
+        ledger.clear_funding_evidence(instant_ns)
+        self._save_ledger()
+        logger.warning(
+            "RE-EVIDENCED the FUNDING record for the settlement at %d from its "
+            "evidence slot: booked by a process that died before the record, "
+            "verified against the recorder's row, the booked minute's digests and "
+            "the ledger's per-side totals",
+            instant_ns,
+        )
+        return None
+
+    def _unrecorded_settlement_complaint(self) -> str | None:
+        """A settled instant whose record nothing can supply, named and refused.
+
+        A ledger with no evidence slot may not re-evidence: writing the record
+        would mean inventing its inputs. The one settled instant that may
+        lawfully hold no FUNDING record is the one a ``funding_booking_torn``
+        resolution re-booked before this build wrote slots -- its completion
+        record is the operator's own witness, and it stands as it is.
+        """
+        ledger = self.position.ledger
+        if not ledger.state.settled:
+            return None
+        recorded: set[int] = set()
+        for record in self._log_records():
+            if record.get("kind") == RecordKind.FUNDING.value:
+                funding = record.get("funding")
+                if isinstance(funding, Mapping):
+                    try:
+                        recorded.add(int(funding["settlement_instant_ns"]))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+            operator = record.get("operator")
+            if (
+                isinstance(operator, Mapping)
+                and operator.get("kind") == "funding_booking_torn"
+                and operator.get("phase") == "completed"
+            ):
+                rebook = operator.get("rebook")
+                if isinstance(rebook, Mapping):
+                    try:
+                        recorded.add(int(rebook["instant_ns"]))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+        missing = sorted(set(ledger.state.settled) - recorded)
+        if not missing:
+            return None
+        return (
+            "funding_record_unrecoverable: the carry ledger holds settlement(s) "
+            f"{missing} that the decision log holds neither a FUNDING record nor a "
+            "funding_booking_torn resolution for, and a ledger written before "
+            "chimera.carry-ledger/4 keeps no evidence to rebuild a record from. "
+            "Writing one would mean inventing its rate, mark, notional and side, so "
+            "the halt stands and the operator adjudicates from the files"
+        )
+
+    def _log_holds_funding(self, instant_ns: int) -> bool:
+        """Whether the verified log already holds the settlement's FUNDING record."""
+        for record in self._log_records():
+            if record.get("kind") != RecordKind.FUNDING.value:
+                continue
+            funding = record.get("funding")
+            if isinstance(funding, Mapping) and funding.get("settlement_instant_ns") == (
+                int(instant_ns)
+            ):
+                return True
+        return False
+
+    def _last_funding_totals(self) -> tuple[Decimal, Decimal]:
+        """The log's last FUNDING record's running totals, or zero when none."""
+        for record in reversed(list(self._log_records())):
+            if record.get("kind") != RecordKind.FUNDING.value:
+                continue
+            funding = record.get("funding")
+            if not isinstance(funding, Mapping):
+                continue
+            try:
+                return (
+                    Decimal(str(funding["funding_paid_total"])),
+                    Decimal(str(funding["funding_received_total"])),
+                )
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                continue
+        return ZERO, ZERO
 
     def self_check(self, *, allow_dirty: bool = False) -> str | None:
         """Section 8.1's SELF_CHECK row. Returns a reason, or None if sound.
@@ -2812,6 +3167,22 @@ class DemoRunner:
                 continue
             if instant_ns in ledger.state.settled:
                 continue  # already booked: no economics, and no second record
+            # P1 #2: one settlement's evidence slot at a time. A slot left
+            # standing by a process that died between its booking's save and
+            # its record's append is the only durable statement of what that
+            # settlement was booked on; booking ANOTHER settlement under it
+            # would overwrite the one fact the recovery has, so it is refused
+            # until the recovery start has re-evidenced the standing one. A
+            # slot for THIS instant is the re-entry a pre-booking death takes,
+            # and is written over with the same values.
+            pending = ledger.state.funding_evidence
+            if pending is not None and pending["instant_ns"] != instant_ns:
+                return (
+                    "funding_evidence_unresolved: the ledger holds evidence for the "
+                    f"settlement at {pending['instant_ns']} whose FUNDING record the "
+                    "log does not hold; that recovery runs before another settlement "
+                    "may be booked"
+                )
             # The halted start's entry guard, BEFORE anything is booked
             # (`stalled`: this booking is the only witness a funding row will
             # ever get -- the runner never ticks again). One standing dispute
@@ -2853,6 +3224,31 @@ class DemoRunner:
                 # funding_booking_torn` tell a settlement Aegis counted from one
                 # it missed, whatever the log last restated (a RESUME, an
                 # OPERATOR or an incomplete minute restates nothing).
+                # P1 #2: the same save carries the settlement's full evidence
+                # slot, because the booking's own save below clears the guard
+                # and drops the owed entry -- and between that save and the
+                # record's append a process death leaves the settlement booked
+                # with its rate, mark, notional and side nowhere else on disk.
+                # The slot survives the booking and is cleared only once the
+                # record is verifiably in the log.
+                ledger.note_funding_evidence(
+                    {
+                        "instant_ns": int(instant_ns),
+                        "settlement_id": str(settlement.settlement_id),
+                        "symbol": str(settlement.symbol),
+                        "rate": str(settlement.rate),
+                        "mark_price": str(settlement.mark_price),
+                        "quantity": str(exposure.quantity),
+                        "side": exposure.side.value,
+                        "open_instant_ns": int(opened),
+                        "booked_minute_ms": int(minute_ms),
+                        "um_minute_digest": str(state.perp_digest),
+                        "spot_minute_digest": str(state.spot_digest),
+                        "inputs_hash": _prefixed(_inputs_hash(state)),
+                        "funding_adverse_streak": int(self.risk.state.funding_adverse_streak),
+                        "funding_halt": bool(self.risk.state.funding_halt),
+                    }
+                )
                 ledger.note_aegis_funding_before(
                     instant_ns,
                     funding_adverse_streak=self.risk.state.funding_adverse_streak,
@@ -2925,6 +3321,13 @@ class DemoRunner:
                 minute_ns,
                 self._funding_payload(state, settlement, flow, mark, row, exposure),
             )
+            # P1 #2: the record is committed, so the evidence slot that carried
+            # it may retire -- in the save AFTER the append, never before. A
+            # death between the two leaves a start that finds the record in the
+            # log and clears the slot, writing nothing else; a death before the
+            # append leaves the slot standing for the re-evidence to work from.
+            if ledger.clear_funding_evidence(instant_ns):
+                self._save_ledger()
             self.save_state()
         return None
 

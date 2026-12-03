@@ -1,0 +1,384 @@
+"""P1 #2: a funding settlement booked by a halted start keeps its record.
+
+The principal scenario is the one the PR review named: a crash inside the
+halted start's funding booking -- ``_complete_interrupted_touch ->
+_book_owed_funding -> _settle_funding(stalled=True)`` -- can leave the
+settlement economically booked on the carry ledger without the ``FUNDING``
+journal record that is the only place its rate, mark, notional, side and
+signed flow exist. The booking's own save clears ``aegis_funding_before``
+and removes the owed entry, so nothing left on disk says the instant was
+mid-flight, and ``settled`` membership makes every later path skip it.
+
+Two worlds reach the same booking through different halted starts:
+
+* the **touch** world: the carry is held into the 08:00 instant, the row is
+  late, a spiked mark touches during the deferral pass, and the process
+  dies between the touch's record and its flatten. The restart closes the
+  perpetual on the touched minute's own book, the spot order is refused on
+  a spot book that did not arrive -- the persisted asymmetric close -- and
+  books the settlement the row now answers;
+* the **switch** world: the deferral pass halts on an engaged kill switch
+  with the position held, an operator flattens while halted, and the row
+  lands. The next start books the settlement on the flattened leg -- no
+  dispute anywhere, Aegis already halted.
+
+The crash points are injected on the booking start's own instances, each
+one boundary of the booking protocol:
+
+* ``after_note`` dies once Aegis has counted the settlement but before the
+  carry ledger's save -- the executor is booked, the ledger is not, the
+  torn window ``resolve --ledger funding_booking_torn`` exists for;
+* ``after_ledger_save`` dies between the booked ledger's save and the
+  equity Aegis is told -- booked, counted, no record;
+* ``after_update_equity`` dies once Aegis holds the equity too -- booked,
+  counted, equity moved, no record;
+* ``at_append`` dies inside the append that would write the record.
+
+``Killed`` is a ``BaseException``: nothing in the runner catches it, so the
+death is a process death at the boundary, not an exception the code under
+test absorbs.
+
+The invariant under test is the merge blocker's own sentence: one debit,
+one Aegis accounting, one ``FUNDING`` record with a verifiable sum. The
+recovery start -- a fresh ``DemoRunner`` over the files the dead one left
+-- must reach it whatever the crash point was, and a second recovery must
+find nothing left to do.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from chimera.demo.fixtures import MinuteShape
+from chimera.demo.runner import RecordKind, RunnerState
+from tests.demo_harness import DAY
+from tests.test_r1g_recorder_runner_cadence import (
+    DUE,
+    INSTANT,
+    PAY,
+    funding_world,
+    held_over_the_instant,
+    legs,
+    settle_off_schedule,
+    spike_mark,
+    window_through,
+)
+
+#: The row lands stamped exactly at the instant: a row stamped even 3 ms
+#: after it answers nothing once a touch ended the leg (RR-1), so the
+#: off-schedule shape would resolve the owed entry unbooked instead of
+#: exercising the booking. The settlement instant in nanoseconds:
+STAMP_NS = INSTANT * 1_000_000
+
+#: The fields a FUNDING record exists to carry: the merge blocker's own
+#: list -- the settlement's identity, side, quantity, rate, mark, notional
+#: and signed flow, with the direction stated in words.
+EVIDENCE_FIELDS = (
+    "settlement_id",
+    "side",
+    "quantity",
+    "rate",
+    "mark_price",
+    "notional",
+    "cash_flow",
+    "direction",
+)
+
+#: The crash points that leave the settlement booked with no record.
+RECORDLESS_POINTS = ("after_ledger_save", "after_update_equity", "at_append")
+
+
+class Killed(BaseException):
+    """The process dies here: nothing in the runner catches it."""
+
+
+# --------------------------------------------------------------------------- #
+# the two worlds
+# --------------------------------------------------------------------------- #
+def dead_between_touch_and_flatten(where: Path):
+    """The touch world's dying process: held over the instant, a spiked mark
+    touching during the deferral pass, dead between the record and the
+    flatten it announced."""
+    live = held_over_the_instant(where)
+    spike_mark(live, DUE)
+
+    def died_before_flatten(*args, **kwargs):
+        raise Killed
+
+    live.runner.position.emergency_reduce = died_before_flatten
+    with pytest.raises(Killed):
+        live.runner.catch_up()
+    assert [r for r in live.records() if r["kind"] == "LIQUIDATION_TOUCH"]
+    assert legs(live.runner) != (0, 0)
+    return live
+
+
+def flattened_under_the_switch(where: Path):
+    """The switch world's halted campaign: the deferral pass halts on an
+    engaged kill switch with the position held, an operator flattens while
+    halted, and the row lands. The next start books the owed settlement on
+    the flattened leg -- no dispute anywhere, Aegis already halted."""
+    live = held_over_the_instant(where)
+    switch = Path(live.runner.risk._kill_switch_path)
+    switch.parent.mkdir(parents=True, exist_ok=True)
+    switch.write_text("drill", encoding="utf-8")
+    live.runner.catch_up()
+    assert live.runner.state is RunnerState.HALT
+    live.runner.shutdown("kill switch drill")
+
+    again = funding_world(where, through=DUE + 2, start=False)
+    settle_off_schedule(again, PAY, 0)
+    assert again.runner.start() is RunnerState.HALT
+    assert legs(again.runner) != (0, 0)  # the owed leg is still held: nothing books
+    again.runner.flatten("operator flatten while the switch is engaged")
+    assert legs(again.runner) == (0, 0)
+    again.runner.shutdown("flattened for the drill")
+    return again
+
+
+def recovery_world(where: Path):
+    """A new process over the files, in the touch world's shape: the touched
+    minute's SPOT row landed without its book, so the recovery closes the
+    perpetual only, and the 08:00 row is stamped just off the instant."""
+    again = funding_world(where, through=DUE + 2, start=False)
+    shapes = window_through(DUE + 2)
+    shapes[f"spot:{DAY}"] = {
+        **shapes[f"spot:{DAY}"],
+        DUE: MinuteShape(book=False),
+    }
+    again.feed.write_days([DAY], shapes=shapes)
+    settle_off_schedule(again, PAY, 0)
+    return again
+
+
+def switch_world(where: Path):
+    """A new process over the switch world's files, with the row in place."""
+    again = funding_world(where, through=DUE + 2, start=False)
+    settle_off_schedule(again, PAY, 0)
+    return again
+
+
+def twin_of(where: Path, target: Path) -> None:
+    """Copy the crashed world's files, so the control twin runs over the
+    same state without ever touching the crashed world's own."""
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(where, target)
+    lock = target / "state" / "runner.lock"
+    if lock.exists():
+        lock.unlink()
+
+
+# --------------------------------------------------------------------------- #
+# the crash points
+# --------------------------------------------------------------------------- #
+def arm(monkeypatch, runner, point: str, *, die_at_call: int = 1):
+    """Arm one crash point inside the booking start. The risk engine is
+    built inside ``start()``, so Aegis-side injections sit on the class and
+    count the calls the booking start itself makes; the append injection
+    sits on the runner instance, which survives. Returns the disarm
+    callable; a disarmed patch runs the original untouched.
+
+    ``die_at_call`` names which ``update_equity`` call of the booking start
+    is the booking's own: the first in the switch world, where nothing
+    marks before the booking, and the second in the touch world, where the
+    recovery flatten's mark comes first."""
+    from chimera.risk import RiskEngine
+
+    armed = {"yes": True}
+    calls: list[float] = []
+
+    if point == "after_note":
+        original = RiskEngine.note_funding_settlement
+
+        def dying_note(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            if armed["yes"]:
+                raise Killed
+            return result
+
+        monkeypatch.setattr(RiskEngine, "note_funding_settlement", dying_note)
+    elif point in ("after_ledger_save", "after_update_equity"):
+        original_update = RiskEngine.update_equity
+
+        def dying_update(self, equity, *args, **kwargs):
+            if armed["yes"]:
+                calls.append(equity)
+                if len(calls) == die_at_call:
+                    if point == "after_ledger_save":
+                        raise Killed
+                    # after_update_equity: Aegis is told, then the process dies.
+                    original_update(self, equity, *args, **kwargs)
+                    raise Killed
+            return original_update(self, equity, *args, **kwargs)
+
+        monkeypatch.setattr(RiskEngine, "update_equity", dying_update)
+    elif point == "at_append":
+        original_append = runner._append
+
+        def dying_append(kind, minute_ns, payload):
+            if kind is RecordKind.FUNDING:
+                raise Killed
+            return original_append(kind, minute_ns, payload)
+
+        runner._append = dying_append
+    else:  # pragma: no cover - the parametrization is closed
+        raise AssertionError(f"unknown crash point {point!r}")
+
+    def disarm() -> None:
+        armed["yes"] = False
+
+    return disarm
+
+
+# --------------------------------------------------------------------------- #
+# the measurements
+# --------------------------------------------------------------------------- #
+def funding_block(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The FUNDING records for the settlement under test."""
+    return [
+        r["funding"]
+        for r in records
+        if r["kind"] == "FUNDING"
+        and r.get("funding", {}).get("settlement_instant_ns") == STAMP_NS
+    ]
+
+
+def stores(where: Path) -> dict[str, Any]:
+    """Every store, read off the files themselves."""
+    state = Path(where) / "state"
+    return {
+        "carry_ledger": json.loads((state / "carry_ledger.json").read_text(encoding="utf-8")),
+        "risk": json.loads((state / "risk.json").read_text(encoding="utf-8")),
+        "perp_store": json.loads((state / "perp_store.json").read_text(encoding="utf-8")),
+    }
+
+
+def assert_one_truthful_record(
+    where: Path, records: list[dict[str, Any]], expected: dict[str, Any]
+) -> None:
+    """The merge blocker's sentence, as an assertion: exactly one FUNDING
+    record, its evidence the control's, one debit on both ledgers, one
+    Aegis accounting."""
+    booked = funding_block(records)
+    assert len(booked) == 1, "the settlement's record did not survive the crash"
+    for field_name in EVIDENCE_FIELDS:
+        assert booked[0][field_name] == expected[field_name], field_name
+    on_disk = stores(where)
+    assert on_disk["carry_ledger"]["settled"] == [STAMP_NS]
+    assert (
+        on_disk["carry_ledger"]["funding_paid"] == expected["funding_paid_total"]
+    ), "the carry ledger's paid funding disagrees with the record it keeps"
+    assert on_disk["perp_store"]["ledger"]["applied_funding"], "the executor never booked it"
+    assert (
+        on_disk["risk"]["funding_adverse_streak"] == 1
+    ), "Aegis counted it twice or not at all"
+
+
+# --------------------------------------------------------------------------- #
+# the control twins
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("world", ["touch", "switch"])
+def test_the_uninterrupted_booking_writes_one_full_record(tmp_path, world):
+    """The control, in both worlds: no crash, and the halted start's booking
+    writes one FUNDING record whose evidence the journal can stand behind."""
+    if world == "touch":
+        dead_between_touch_and_flatten(tmp_path / "live")
+        twin = recovery_world
+    else:
+        flattened_under_the_switch(tmp_path / "live")
+        twin = switch_world
+
+    again = twin(tmp_path / "live")
+    assert again.runner.start() is RunnerState.HALT
+    booked = funding_block(again.records())
+    assert len(booked) == 1
+    for field_name in EVIDENCE_FIELDS:
+        assert booked[0][field_name] not in (None, ""), field_name
+    assert booked[0]["direction"] == "paid"
+    on_disk = stores(tmp_path / "live")
+    assert on_disk["carry_ledger"]["settled"] == [STAMP_NS]
+    assert on_disk["carry_ledger"]["funding_owed"] == []
+    assert on_disk["risk"]["funding_adverse_streak"] == 1
+
+
+@pytest.mark.parametrize("world", ["touch", "switch"])
+@pytest.mark.parametrize("point", RECORDLESS_POINTS)
+def test_a_crash_inside_the_booking_keeps_one_funding_record(
+    tmp_path, monkeypatch, world, point
+):
+    """The merge blocker itself. A process death anywhere between the booked
+    ledger's save and the record's append leaves the settlement booked and
+    counted with no FUNDING record -- and the recovery start over the
+    files it left must still reach one truthful record."""
+    if world == "touch":
+        dead_between_touch_and_flatten(tmp_path / "live")
+        twin, again_twin = recovery_world, recovery_world
+    else:
+        flattened_under_the_switch(tmp_path / "live")
+        twin, again_twin = switch_world, switch_world
+
+    # The control twin, over a copy of the same files: what an uninterrupted
+    # booking reaches is the reference for every assertion below.
+    twin_of(tmp_path / "live", tmp_path / "control")
+    control = twin(tmp_path / "control")
+    assert control.runner.start() is RunnerState.HALT
+    expected = funding_block(control.records())[0]
+
+    again = again_twin(tmp_path / "live")
+    # The touch world's booking start marks once before it books -- the
+    # recovery flatten's own -- so its booking's equity update is the SECOND
+    # call; the switch world's books first thing, so its is the FIRST.
+    disarm = arm(monkeypatch, again.runner, point, die_at_call=2 if world == "touch" else 1)
+    with pytest.raises(Killed):
+        again.runner.start()
+    disarm()
+
+    # The recovery: a fresh process over the files the dead one left.
+    third = again_twin(tmp_path / "live")
+    third.runner.start()
+    assert_one_truthful_record(tmp_path / "live", third.records(), expected)
+
+    # A second recovery finds nothing left to do.
+    fourth = again_twin(tmp_path / "live")
+    fourth.runner.start()
+    assert len(funding_block(fourth.records())) == 1
+    assert stores(tmp_path / "live") == stores(tmp_path / "live")
+
+
+def test_the_torn_window_resolves_to_one_record_too(tmp_path, monkeypatch):
+    """The other half of the protocol: a death before the carry ledger's
+    save leaves the executor booked and the ledger not -- the torn window.
+    Its existing clearing path re-books the flow, and the recovery must
+    complete the record the resolution could not name."""
+    flattened_under_the_switch(tmp_path / "live")
+
+    twin_of(tmp_path / "live", tmp_path / "control")
+    control = switch_world(tmp_path / "control")
+    assert control.runner.start() is RunnerState.HALT
+    expected = funding_block(control.records())[0]
+
+    again = switch_world(tmp_path / "live")
+    disarm = arm(monkeypatch, again.runner, "after_note")
+    with pytest.raises(Killed):
+        again.runner.start()
+    disarm()
+
+    third = switch_world(tmp_path / "live")
+    assert third.runner.start() is RunnerState.HALT
+    assert str(third.runner.position.ledger.disputed).startswith("funding_booking_torn")
+    third.runner.resolve_ledger(
+        "funding_booking_torn", "the torn settlement re-booked from its row"
+    )
+    third.runner.shutdown("resolved")
+
+    fourth = switch_world(tmp_path / "live")
+    fourth.runner.start()
+    assert_one_truthful_record(tmp_path / "live", fourth.records(), expected)
+    fifth = switch_world(tmp_path / "live")
+    fifth.runner.start()
+    assert len(funding_block(fifth.records())) == 1

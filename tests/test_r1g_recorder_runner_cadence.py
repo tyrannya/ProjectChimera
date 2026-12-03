@@ -1220,7 +1220,11 @@ def test_a_crash_between_the_booking_and_its_record_books_nothing_twice(tmp_path
     entry gone in the same carry-ledger save -- and the process dies before its
     FUNDING record. The next start recovers (section 9.3; the dying start's own
     STARTUP record is the one ahead of the state file, so that is the cause
-    named) and books nothing again: the economics are the replay's, once."""
+    named), books nothing again, and re-evidences the record the death left
+    unwritten: the evidence slot the booking's save kept is verified against
+    the recorder's row, the booked minute's digests and the ledger's per-side
+    totals, and the journal holds one FUNDING record whose economics are the
+    replay's, once. A second restart books nothing further."""
     live = liquidated_while_deferred(tmp_path / "live")
     config = live.runner.config
     live.runner.shutdown("halted by the touch")
@@ -1239,12 +1243,31 @@ def test_a_crash_between_the_booking_and_its_record_books_nothing_twice(tmp_path
     with pytest.raises(RuntimeError, match="killed before"):
         dying.runner.start()
     assert owed_on_disk(dying) == []
+    # The booking's save kept the settlement's evidence slot: the one durable
+    # statement of what the record that never landed would have carried.
+    ledger_file = json.loads(
+        (dying.state_dir / "carry_ledger.json").read_text(encoding="utf-8")
+    )
+    assert ledger_file["funding_evidence"]["instant_ns"] == INSTANT * 1_000_000
 
     again = restarted(tmp_path / "live", config, RECEIVE)
-    assert fundings(again) == []
+    assert fundings(again) == [(iso(DUE), INSTANT)]
     recovery = [r for r in again.records() if r["kind"] == "RECOVERY"]
     assert [r["recovery"]["cause"] for r in recovery] == ["LOG_AHEAD_OF_STATE"]
     assert economics(again.runner) == economics(replayed(tmp_path / "replay", RECEIVE).runner)
+    # The re-evidenced record carries the settlement's own evidence, exactly
+    # once, and the slot it was rebuilt from has retired.
+    booked = [r["funding"] for r in again.records() if r["kind"] == "FUNDING"]
+    assert len(booked) == 1
+    assert booked[0]["settlement_instant_ns"] == INSTANT * 1_000_000
+    assert booked[0]["direction"] == "received"
+    after = json.loads((again.state_dir / "carry_ledger.json").read_text(encoding="utf-8"))
+    assert after["funding_evidence"] is None
+
+    # A second restart converges: nothing new is booked, recorded or cleared.
+    later = restarted(tmp_path / "live", config, RECEIVE)
+    assert fundings(later) == [(iso(DUE), INSTANT)]
+    assert economics(later.runner) == economics(again.runner)
 
 
 def test_a_touch_recorded_before_the_flatten_persisted_still_owes_the_settlement(
