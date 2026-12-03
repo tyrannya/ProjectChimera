@@ -241,7 +241,14 @@ FUNDING_SOURCE = (
     "booked per record, which the contract's 8-hourly settlement schedule "
     "guarantees; a record carrying two would understate both magnitudes by the "
     "smaller of them. The runner writes one FUNDING record per settlement and "
-    "skips a settlement it has already booked, so no such record is produced."
+    "skips a settlement it has already booked, so no ordinary record carries "
+    "two. A settlement whose record a process death left unwritten is "
+    "re-evidenced once, from the booking's own durable evidence, verified "
+    "against the recorder's row and the ledger's per-side totals; the record "
+    "restates the cumulative the booking already moved -- as the first record "
+    "after the booking its increment is the settlement's own flow, and where a "
+    "torn resolution already restated that cumulative its increment is zero -- "
+    "so the split stays exact."
 )
 
 #: The quantities :func:`monthly_report` knows how to compute. Counting only, on

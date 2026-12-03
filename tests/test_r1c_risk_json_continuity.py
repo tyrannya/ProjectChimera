@@ -125,7 +125,13 @@ def campaign(tmp_path: Path, *, minutes: int = MINUTES):
     return harness
 
 
-def restart(tmp_path: Path, config, *, days: tuple[str, ...] = (DAY,)) -> Any:
+def restart(
+    tmp_path: Path,
+    config,
+    *,
+    days: tuple[str, ...] = (DAY,),
+    settlements: tuple[tuple[int, ...], str] | None = None,
+) -> Any:
     """A second process over the same files, as production really builds one.
 
     ``now_ns`` is seeded past the log's tail because the campaigns here are
@@ -135,10 +141,21 @@ def restart(tmp_path: Path, config, *, days: tuple[str, ...] = (DAY,)) -> Any:
     rightly refuses a record whose clock moved backwards. Seeding the clock from
     the log's tail is canonical R1-i's item for the CLI; here it is the harness
     standing in for the recorder minutes a real campaign would have.
+
+    ``settlements`` re-writes the fixture's settlement rows after the rebuild:
+    a world whose live process wrote non-default rows (the funding-crash
+    worlds) must keep them, or the files the restart reads are not the files
+    the dying process booked from -- and the P1 #2 re-evidence step rightly
+    refuses to verify a settlement against a row that is no longer there.
+    The recorder never rewrites its rows; the harness does, so the harness
+    puts them back.
     """
     state_dir = Path(config.runner_setting("state_dir"))
     committed = records(state_dir)
     resumed = build(tmp_path, days=days, config=config, start=False)
+    if settlements is not None:
+        hours, rate = settlements
+        resumed.feed.write_settlements(list(days), hours=hours, rate=rate)
     tail = max((int(r["runner_now_ns"]) for r in committed), default=None)
     resumed.runner.start(now_ns=None if tail is None else tail + 60_000_000_000)
     return resumed
@@ -2230,8 +2247,7 @@ def test_b4_a_real_crash_mismatch_is_reconciled_after_the_verdict(tmp_path, monk
     assert accounted is not None and float(accounted) != found["equity"]
 
     calls = seed_or_reconcile_calls(monkeypatch)
-    resumed = restart(tmp_path, config)
-
+    resumed = restart(tmp_path, config, settlements=((1,), "-0.0001"))
     verdict = resumed.runner.risk_continuity
     assert verdict.fault is RiskContinuityFault.RISK_STATE_MISMATCH
     assert verdict.crash_transition == "funding", "R1-i proves the funding-streak window"
@@ -2264,7 +2280,7 @@ def test_b4_skipping_the_post_verdict_reconciliation_would_be_caught(tmp_path, m
     harness = crash_before_a_paid_settlement_is_recorded(tmp_path)
     monkeypatch.setattr(runner_module, "seed_or_reconcile_equity", lambda *a, **k: None)
 
-    resumed = restart(tmp_path, harness.runner.config)
+    resumed = restart(tmp_path, harness.runner.config, settlements=((1,), "-0.0001"))
 
     assert resumed.runner.state is RunnerState.READY, "the dispute went unnoticed"
 

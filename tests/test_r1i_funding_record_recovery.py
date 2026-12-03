@@ -382,3 +382,154 @@ def test_the_torn_window_resolves_to_one_record_too(tmp_path, monkeypatch):
     fifth = switch_world(tmp_path / "live")
     fifth.runner.start()
     assert len(funding_block(fifth.records())) == 1
+
+
+# --------------------------------------------------------------------------- #
+# fabrication and tampering are refused, never written around
+# --------------------------------------------------------------------------- #
+def test_a_row_that_changed_after_the_booking_is_refused_not_written(tmp_path, monkeypatch):
+    """Negative control. The recorder's row is the primary evidence: a rate
+    that is not the one the settlement was booked from must refuse the record
+    and preserve every byte, for as many starts as it takes."""
+    flattened_under_the_switch(tmp_path / "live")
+
+    again = switch_world(tmp_path / "live")
+    disarm = arm(monkeypatch, again.runner, "after_update_equity", die_at_call=1)
+    with pytest.raises(Killed):
+        again.runner.start()
+    disarm()
+
+    # The row rewritten between the booking and the recovery: a different
+    # rate for the same stamped instant. The tamper is applied to the files
+    # the RECOVERY process will read, after its world is built -- building
+    # the world rewrites the feed, so an earlier tamper would be undone.
+    third = switch_world(tmp_path / "live")
+    path = third.feed.normalizer.settlements_path("um")
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        if row["funding_time_ms"] == INSTANT:
+            row["funding_rate"] = "0.0009"
+    path.write_text(
+        "".join(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    before = stores(tmp_path / "live")
+    assert third.runner.start() is RunnerState.HALT
+    assert third.runner.halt_reason.startswith("funding_evidence_unverifiable")
+    assert "rate" in third.runner.halt_reason
+    assert len(funding_block(third.records())) == 0, "a changed row wrote a record"
+    assert stores(tmp_path / "live") == before, "a refusal changed the files"
+
+    # The refusal is idempotent: a second start over files still holding the
+    # changed row names the same finding. The world's own rebuild rewrites
+    # the feed, so the tamper is re-applied to the files it will read.
+    fourth = switch_world(tmp_path / "live")
+    path = fourth.feed.normalizer.settlements_path("um")
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        if row["funding_time_ms"] == INSTANT:
+            row["funding_rate"] = "0.0009"
+    path.write_text(
+        "".join(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    fourth.runner.start()
+    assert fourth.runner.halt_reason.startswith("funding_evidence_unverifiable")
+    assert len(funding_block(fourth.records())) == 0
+
+
+def test_a_recorded_minute_that_changed_after_the_booking_is_refused(tmp_path, monkeypatch):
+    """Negative control. The booked minute's own digests are re-read: a
+    recorded file rewritten since the booking must refuse the record rather
+    than carry evidence nobody can verify."""
+    import pandas as pd
+
+    flattened_under_the_switch(tmp_path / "live")
+
+    again = switch_world(tmp_path / "live")
+    disarm = arm(monkeypatch, again.runner, "after_update_equity", die_at_call=1)
+    with pytest.raises(Killed):
+        again.runner.start()
+    disarm()
+
+    # The booked minute's perpetual close rewritten after the death -- applied
+    # to the files the RECOVERY process reads, after its world is built, so
+    # the world's own rewrite cannot undo it. The minute is the slot's own
+    # `booked_minute_ms`, read from the ledger rather than guessed.
+    third = switch_world(tmp_path / "live")
+    slot = stores(tmp_path / "live")["carry_ledger"]["funding_evidence"]
+    minute_ms = int(slot["booked_minute_ms"])
+    path = third.feed.normalizer.parquet_path("um", DAY)
+    frame = pd.read_parquet(path)
+    frame.loc[frame["minute_open_ms"] == minute_ms, "kline_close"] = (
+        frame.loc[frame["minute_open_ms"] == minute_ms, "kline_close"] + 7.0
+    )
+    frame.to_parquet(path, index=False)
+    before = stores(tmp_path / "live")
+    assert third.runner.start() is RunnerState.HALT
+    assert third.runner.halt_reason.startswith("funding_evidence_unverifiable")
+    assert "digest" in third.runner.halt_reason
+    assert len(funding_block(third.records())) == 0
+    assert stores(tmp_path / "live") == before
+
+
+def test_a_risk_state_that_contradicts_the_booking_order_is_refused(tmp_path, monkeypatch):
+    """Negative control. Aegis's guard is proved from the slot's recorded
+    prior: a risk.json that reads as neither that prior nor that prior carried
+    through the settlement contradicts the code's own order (the note persists
+    before the ledger's save) and refuses the record."""
+    flattened_under_the_switch(tmp_path / "live")
+
+    again = switch_world(tmp_path / "live")
+    disarm = arm(monkeypatch, again.runner, "after_update_equity", die_at_call=1)
+    with pytest.raises(Killed):
+        again.runner.start()
+    disarm()
+
+    # The guard rewritten to a streak nothing in this booking could have
+    # reached: the slot says the prior was 0, the note makes it 1, and the
+    # file says 5.
+    risk_path = tmp_path / "live" / "state" / "risk.json"
+    payload = json.loads(risk_path.read_text(encoding="utf-8"))
+    payload["funding_adverse_streak"] = 5
+    risk_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    third = switch_world(tmp_path / "live")
+    assert third.runner.start() is RunnerState.HALT
+    assert "funding" in third.runner.halt_reason
+    assert len(funding_block(third.records())) == 0, "a contradicting guard wrote a record"
+
+
+def test_a_settlement_without_evidence_on_an_older_ledger_is_refused(tmp_path, monkeypatch):
+    """Negative control and the compatibility rule. A settled instant with no
+    FUNDING record on a ledger written before version 4 holds no evidence, so
+    the record is refused with the reason named -- never fabricated. The one
+    lawful recordless state is a torn resolution's own completion."""
+    flattened_under_the_switch(tmp_path / "live")
+
+    again = switch_world(tmp_path / "live")
+    disarm = arm(monkeypatch, again.runner, "after_update_equity", die_at_call=1)
+    with pytest.raises(Killed):
+        again.runner.start()
+    disarm()
+
+    # The ledger rewritten as its version 3 self: the booking is there, the
+    # evidence slot is not.
+    ledger_path = tmp_path / "live" / "state" / "carry_ledger.json"
+    payload = json.loads(ledger_path.read_text(encoding="utf-8"))
+    payload["schema"] = "chimera.carry-ledger/3"
+    payload.pop("funding_evidence")
+    ledger_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    third = switch_world(tmp_path / "live")
+    assert third.runner.start() is RunnerState.HALT
+    assert third.runner.halt_reason.startswith(
+        "funding_record_unrecoverable"
+    ), third.runner.halt_reason
+    assert len(funding_block(third.records())) == 0, "a record was invented for a /3 ledger"
+    settled = json.loads(ledger_path.read_text(encoding="utf-8"))["settled"]
+    assert settled, "the booking itself is untouched by the refusal"

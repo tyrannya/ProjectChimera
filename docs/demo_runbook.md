@@ -371,6 +371,40 @@ keeps the entry. The service does not restart a halted campaign
 command exits halted, as it should. The safety pass's touch uses an equity that
 leaves the unknown settlement out; that is unchanged.
 
+**A booking whose record a process death left unwritten is re-evidenced by the
+next start** (P1 #2). The booking's own ledger save clears the guard and drops
+the owed entry, and the `FUNDING` record -- the only place the settlement's
+rate, mark, notional, side and signed flow exist -- is appended after it: a
+death between the two left the settlement booked and counted with no record
+anywhere, permanently. The carry ledger (`chimera.carry-ledger/4`) now keeps a
+`funding_evidence` slot, written in the same save that notes Aegis's guard and
+cleared only once the record is verifiably in the log. A start that finds a
+slot whose settlement is booked with no record writes the record from it, and
+believes the slot only against what it can check independently: the
+recorder's own settlement row, the booked minute's own recorded digests, the
+ledger's own per-side movement since the log's last `FUNDING` record, and
+Aegis's guard proved from the slot's recorded prior. No operator action is
+required and none exists; the record carries the settlement's own evidence and
+its `runner_now_ns` is the recovery start's, which is what a restart's records
+always carry. Three halts name what the step refused, and none has a clearing
+path, because in each case writing the record would mean inventing its inputs:
+
+* `funding_evidence_unverifiable` -- the row, the recorded minute or the
+  ledger's totals do not match the slot, or Aegis's guard contradicts the
+  code's own order. Check the named pair of values; a row or a recorded file
+  that genuinely changed is a finding in its own right, and the halt stands
+  until it is explained.
+* `funding_evidence_unresolved` -- a settlement was booked under a slot for
+  another whose record is still missing. Run the start again: the standing one
+  is recovered first, and the new settlement books on the start after it.
+* `funding_record_unrecoverable` -- the ledger holds a settled instant with
+  neither a `FUNDING` record nor a `funding_booking_torn` resolution, and was
+  written before `/4`, so it holds no evidence to rebuild a record from.
+  Writing one would mean inventing its inputs, so the halt stands and the
+  operator adjudicates from the files. A settlement resolved by
+  `resolve --ledger funding_booking_torn` before `/4` is the one lawful
+  recordless state, and stands as it is.
+
 The entry answers only the exposure it actually held (RR-1). A touch flattens at
 the close of the minute that touched -- where a replay's own tick flattens --
 and records that close on the entry (`held_until_ns`). A row stamped at or
@@ -636,7 +670,7 @@ Each needs `--note` (a note that is empty or only whitespace is refused), and
 | a leg's reconciliation mismatch (store and Aegis) | `resolve --symbol SYMBOL` | clears the store's and Aegis's flag and reconstructs from the stores |
 | `ledger_store_mismatch` | `resolve --ledger ledger_store_mismatch` | **re-books** the ledger's levels from the stores; the opening instant comes from the crashed minute, and a one-legged position gets the correction it would have started |
 | `asymmetric_close` | `resolve --ledger asymmetric_close` | **re-books** as above. If one leg still holds, `flatten` it instead |
-| `funding_booking_torn` | `resolve --ledger funding_booking_torn` | **re-books** the settlement the executor booked and the ledger did not, from the recorder's own settlement row. Aegis counts it only when it is proved not to have already: the carry ledger (`chimera.carry-ledger/3`) records Aegis's funding guard as it stood before that exact settlement, saved before the executor booked it, and Aegis must hold either that guard (missed: noted now) or that guard carried through this one settlement (counted: not noted again). A ledger written before `/3`, or an Aegis in neither state, is **refused** |
+| `funding_booking_torn` | `resolve --ledger funding_booking_torn` | **re-books** the settlement the executor booked and the ledger did not, from the recorder's own settlement row. Aegis counts it only when it is proved not to have already: the carry ledger (`chimera.carry-ledger/3`, kept by `/4`) records Aegis's funding guard as it stood before that exact settlement, saved before the executor booked it, and Aegis must hold either that guard (missed: noted now) or that guard carried through this one settlement (counted: not noted again). A ledger written before `/3`, or an Aegis in neither state, is **refused**. The settlement's `FUNDING` record -- its rate, mark, notional and flow -- is completed by the next start, from the `funding_evidence` slot the booking's save kept, verified against the row, the minute's digests and the ledger's per-side totals; a ledger written before `/4` keeps no slot, so a settlement resolved under one stands on its completion record alone |
 | `stale_leg` | `resolve --ledger stale_leg` | **re-marks** both legs at the next undecided minute |
 | `ledger_unreadable`, `ledger_capital_mismatch`, `{leg}_ledger_regressed`, `{leg}_store_unreadable`, `identity_violation`, `ledger_behind_log` | `resolve --ledger KIND` | **refuses**, naming the fact no file holds. Restore the file from a good copy (section 6) |
 | Aegis equity dispute (R1-b) | `resolve --equity` | adopts the ledger's equity: request record first |
