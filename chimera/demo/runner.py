@@ -1075,26 +1075,11 @@ class DemoRunner:
             )
         recorded = self._funding_record(instant_ns)
         if recorded is not None:
-            if pending_funding_equity_mark(self.risk, ledger):
-                mark = slot["risk_mark"]
-                equity = ledger.state.last_equity
-                risk = recorded.get("risk")
-                effect = recorded.get("ledger_effect")
-                if (
-                    instant_ns not in self.position.booked_settlement_instants()
-                    or equity is None
-                    or not isinstance(risk, Mapping)
-                    or risk.get("state_hash") != mark["before_hash"]
-                    or risk.get("hash_policy") != RISK_HASH_POLICY
-                    or recorded.get("runner_now_ns") != mark["at_ns"]
-                    or not isinstance(effect, Mapping)
-                    or effect.get("equity") != str(equity)
-                ):
-                    return (
-                        "funding_evidence_unverifiable: the committed FUNDING record "
-                        "does not corroborate the pending equity mark"
-                    )
-                problem = self._complete_funding_equity_mark(equity, mark)
+            mark = slot.get("risk_mark")
+            if mark is not None and (
+                "after_hash" in mark or pending_funding_equity_mark(self.risk, ledger)
+            ):
+                problem = self._recover_committed_funding_mark(instant_ns, recorded, mark)
                 if problem is not None:
                     return problem
             if ledger.clear_funding_evidence(instant_ns):
@@ -1293,6 +1278,44 @@ class DemoRunner:
         )
         return None
 
+    def _recover_committed_funding_mark(
+        self, instant_ns: int, recorded: Mapping[str, Any], mark: Mapping[str, Any]
+    ) -> str | None:
+        """Check the durable journal before letting a booked equity mark retire."""
+        state = self.position.ledger.state
+        equity = state.last_equity
+        before = mark["before_hash"]
+        after = mark.get("after_hash")
+        risk = recorded.get("risk")
+        effect = recorded.get("ledger_effect")
+        refusal = (
+            "funding_evidence_unverifiable: the committed FUNDING record "
+            "does not corroborate the saved equity mark"
+        )
+        if (
+            instant_ns not in state.settled
+            or instant_ns not in self.position.booked_settlement_instants()
+            or equity is None
+            or not isinstance(risk, Mapping)
+            or risk.get("hash_policy") != RISK_HASH_POLICY
+            or not isinstance(effect, Mapping)
+            or effect.get("equity") != str(equity)
+        ):
+            return refusal
+        recorded_hash = risk.get("state_hash")
+        live = _risk_hash(self.risk)
+        if live == before:
+            if recorded_hash != before or (
+                after != before and recorded.get("runner_now_ns") != mark["at_ns"]
+            ):
+                return refusal
+            return self._complete_funding_equity_mark(equity, mark)
+        if after is None or live != after or float(equity) != self.risk.state.equity:
+            return refusal
+        # A normal tick appends before applying the mark. A stalled booking or
+        # re-evidenced record can instead quote the already-applied hash.
+        return None if recorded_hash in (before, after) else refusal
+
     def _complete_funding_equity_mark(
         self, equity: Decimal, mark: Mapping[str, Any]
     ) -> str | None:
@@ -1308,7 +1331,8 @@ class DemoRunner:
                 "funding_evidence_unverifiable: the ledger equity and mark time "
                 "do not reproduce the saved Aegis state"
             )
-        self.risk.update_equity(float(equity), now=booked_at)
+        if expected != mark["before_hash"]:
+            self.risk.update_equity(float(equity), now=booked_at)
         return None
 
     def _unrecorded_settlement_complaint(self) -> str | None:

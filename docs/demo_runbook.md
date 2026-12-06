@@ -390,9 +390,10 @@ contains both Aegis hashes for the transition and the original mark time.
 Recovery can apply the mark at its original UTC time, including the first
 mark of a new UTC day at unchanged equity. A retry after that mark reaches
 disk can verify the full resulting Aegis state before writing the record.
-If the record already exists while the slot still stands, recovery
-checks the exact logged equity, risk hash, and mark time before completing
-the pending mark and retiring the slot. No operator action is
+If the record already exists while the slot still stands, recovery checks
+the logged equity and risk transition before retiring the slot, even when
+both stored risk hashes are equal. A contradictory mark leaves the slot in
+place. No operator action is
 required and none exists; the record carries the settlement's own evidence and
 its `runner_now_ns` is the recovery start's, which is what a restart's records
 always carry. Three halts name what the step refused, and none has a clearing
