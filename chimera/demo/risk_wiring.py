@@ -317,22 +317,37 @@ def ledger_equity(state_dir: Path | str, *, capital: Decimal | float) -> Decimal
     return Decimal(capital) if last is None else last
 
 
-def pending_funding_equity_mark(engine: RiskEngine, ledger: CarryLedger) -> bool:
-    """Whether startup must let the funding recovery verify an interrupted mark."""
+def _booked_funding_risk_mark(ledger: CarryLedger) -> Mapping[str, Any] | None:
     state = ledger.state
     slot = state.funding_evidence
     if slot is None or slot["instant_ns"] not in state.settled or state.last_equity is None:
-        return False
-    mark = slot.get("risk_mark")
+        return None
+    return slot.get("risk_mark")
+
+
+def matches_booked_funding_risk_mark(engine: RiskEngine, ledger: CarryLedger) -> bool:
+    """Keep either persisted side of a funding mark intact until recovery reads it."""
+    mark = _booked_funding_risk_mark(ledger)
+    return mark is not None and risk_state_hash(engine.snapshot()) in (
+        mark["before_hash"],
+        mark.get("after_hash"),
+    )
+
+
+def pending_funding_equity_mark(engine: RiskEngine, ledger: CarryLedger) -> bool:
+    """Whether an interrupted booking still owes its Aegis equity mark."""
+    mark = _booked_funding_risk_mark(ledger)
     if mark is None or mark["before_hash"] != risk_state_hash(engine.snapshot()):
         return False
     if "after_hash" in mark:
         return mark["after_hash"] != mark["before_hash"]
+    equity = ledger.state.last_equity
+    assert equity is not None
     return (
-        float(state.last_equity) != engine.state.equity
+        float(equity) != engine.state.equity
         # Aegis resets the daily loss baseline at its first positive-equity
         # mark of the new UTC day, even when the dollar figure is unchanged.
-        or (state.last_equity > 0 and engine.state.day != utc_day(mark["at_ns"]))
+        or (equity > 0 and engine.state.day != utc_day(mark["at_ns"]))
     )
 
 
@@ -624,9 +639,9 @@ def build_risk_engine(
         engine.hold_for_continuity_adjudication()
         return engine
     ledger = CarryLedger.open(root / "carry_ledger.json", capital=Decimal(capital))
-    if pending_funding_equity_mark(engine, ledger):
-        # A booking can leave the journal's risk hash current (e.g. funding
-        # with no guard change) but its marked ledger ahead of risk.json.
+    if matches_booked_funding_risk_mark(engine, ledger):
+        # A changed switch mirror would obscure the state the booked slot must
+        # verify. Startup checks the switch after it has dealt with the slot.
         return engine
     engine.check_kill_switch()
     seed_or_reconcile_equity(engine, capital=capital, state_dir=root)

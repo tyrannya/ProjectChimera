@@ -609,8 +609,9 @@ def test_funding_recovered_after_midnight_matches_the_booking_day(
     assert (restarted.runner.log.log_dir / f"{NEXT_DAY}.ndjson").is_file()
 
 
-def test_zero_flow_funding_recovery_rolls_aegis_day_at_the_original_mark(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(("offset", "booking_day"), [(-1, DAY), (0, NEXT_DAY)])
+def test_zero_flow_funding_recovery_uses_the_original_utc_day(
+    tmp_path, monkeypatch, offset, booking_day
 ):
     live = tmp_path / "live"
     reference = tmp_path / "control"
@@ -624,15 +625,15 @@ def test_zero_flow_funding_recovery_rolls_aegis_day_at_the_original_mark(
         return harness
 
     control = zero_rate_world(reference)
-    assert control.runner.start(now_ns=at_midnight) is RunnerState.HALT
+    assert control.runner.start(now_ns=at_midnight + offset) is RunnerState.HALT
     expected = funding_block(control.records())[0]
     assert expected["direction"] == "none"
-    assert control.runner.risk.state.day == NEXT_DAY
+    assert control.runner.risk.state.day == booking_day
 
     booking = zero_rate_world(live)
     disarm = arm(monkeypatch, booking.runner, "after_ledger_save")
     with pytest.raises(Killed):
-        booking.runner.start(now_ns=at_midnight)
+        booking.runner.start(now_ns=at_midnight + offset)
     disarm()
     booking.runner.log.close()
     before = stores(live)
@@ -766,7 +767,39 @@ def test_funding_retry_requires_the_full_risk_mark_after_a_second_death(tmp_path
     assert stores(live)["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
 
 
-@pytest.mark.parametrize("quantity", ["oops", "NaN", "0"])
+def test_funding_recovery_checks_the_mark_before_refreshing_the_switch(tmp_path, monkeypatch):
+    live = tmp_path / "live"
+    flattened_under_the_switch(live)
+
+    def zero_rate_world():
+        harness = funding_world(live, through=DUE + 2, start=False)
+        settle_off_schedule(harness, "0", 0)
+        return harness
+
+    booking = zero_rate_world()
+    arm(monkeypatch, booking.runner, "at_append")
+    with pytest.raises(Killed):
+        booking.runner.start()
+    booking.runner.log.close()
+    before = stores(live)
+    mark = before["carry_ledger"]["funding_evidence"]["risk_mark"]
+    assert mark["before_hash"] == mark["after_hash"]
+    (booking.state_dir / "KILL_SWITCH").unlink()
+
+    recovered = zero_rate_world()
+    assert recovered.runner.start() is RunnerState.HALT
+    assert recovered.runner.halt_reason == "kill_switch"
+    assert len(funding_block(recovered.records())) == 1
+    assert stores(live)["carry_ledger"]["funding_evidence"] is None
+    assert not recovered.runner.risk.state.kill_switch
+    recovered.runner.log.close()
+
+    retry = zero_rate_world()
+    assert retry.runner.start() is RunnerState.HALT
+    assert len(funding_block(retry.records())) == 1
+
+
+@pytest.mark.parametrize("quantity", ["oops", "NaN", "0", "1E+999999"])
 def test_funding_recovery_refuses_a_malformed_quantity(tmp_path, monkeypatch, quantity):
     live = tmp_path / "live"
     flattened_under_the_switch(live)
