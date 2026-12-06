@@ -38,7 +38,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -86,6 +86,7 @@ from chimera.demo.risk_continuity import (
 from chimera.demo.risk_wiring import (
     is_equity_reconciliation_halt,
     ledger_equity,
+    matches_booked_funding_risk_mark,
     pending_funding_equity_mark,
     risk_limits,
     seed_or_reconcile_equity,
@@ -748,7 +749,7 @@ class DemoRunner:
             # might have had to preserve. The kill switch is looked at below, as
             # it always was for this case.
             self.risk.release_continuity_hold()
-            if not pending_funding_equity_mark(self.risk, self.position.ledger):
+            if not matches_booked_funding_risk_mark(self.risk, self.position.ledger):
                 seed_or_reconcile_equity(
                     self.risk, capital=self.capital, state_dir=self.state_dir
                 )
@@ -1174,11 +1175,14 @@ class DemoRunner:
         # slot prevents further bookings until this one has a record.
         quantity = Decimal(str(slot["quantity"]))
         sign = 1 if slot["side"] == "LONG" else -1
-        flow = (
-            -Decimal(sign)
-            * (quantity * Decimal(str(slot["mark_price"])))
-            * Decimal(str(slot["rate"]))
-        )
+        try:
+            flow = (
+                -Decimal(sign)
+                * (quantity * Decimal(str(slot["mark_price"])))
+                * Decimal(str(slot["rate"]))
+            )
+        except DecimalException:
+            return "funding_evidence_unverifiable: the saved settlement arithmetic failed"
         anchor_paid, anchor_received = self._last_funding_totals(instant_ns)
         paid = ledger.state.funding_paid - anchor_paid
         received = ledger.state.funding_received - anchor_received
@@ -1295,7 +1299,7 @@ class DemoRunner:
         marked_at = mark["at_ns"]
         if marked_at > self.clock.now_ns:
             return "funding_evidence_unverifiable: the mark is ahead of the decision clock"
-        booked_at = datetime.fromtimestamp(marked_at // 1_000_000_000, timezone.utc)
+        booked_at = _equity_mark_time(marked_at)
         expected = mark.get("after_hash")
         if expected is not None and expected != risk_state_hash(
             self.risk.equity_mark_snapshot(float(equity), booked_at)
@@ -1975,16 +1979,18 @@ class DemoRunner:
         verdict = self._risk_continuity
         if not verdict.disputed:
             return False
-        slot = self.position.ledger.state.funding_evidence
-        if slot is not None and slot["instant_ns"] in self.position.ledger.state.settled:
-            mark = slot.get("risk_mark")
-            if (
-                mark is not None
-                and "after_hash" in mark
-                and self._funding_record(slot["instant_ns"]) is None
-                and _risk_hash(self.risk) not in (mark["before_hash"], mark["after_hash"])
-            ):
-                return True
+        if self._position is not None:
+            state = self._position.ledger.state
+            slot = state.funding_evidence
+            if slot is not None and slot["instant_ns"] in state.settled:
+                mark = slot.get("risk_mark")
+                if (
+                    mark is not None
+                    and "after_hash" in mark
+                    and self._funding_record(slot["instant_ns"]) is None
+                    and _risk_hash(self.risk) not in (mark["before_hash"], mark["after_hash"])
+                ):
+                    return True
         if verdict.crash_transition:
             return False
         return not (verdict.crash_could_explain and triage is not None)
@@ -3011,7 +3017,7 @@ class DemoRunner:
         # Through the same helper as the halt paths above, so the runner has one
         # ledger-persist call and not two spellings of it three lines apart.
         self._save_ledger()
-        self.risk.update_equity(float(mark.equity))
+        self.risk.update_equity(float(mark.equity), now=_equity_mark_time(self.clock.now_ns))
         self.cursor.mark_processed(minute_ms)
 
         record_hash = self._append(
@@ -3413,7 +3419,9 @@ class DemoRunner:
                 # this the two persisted equities disagree and R1-b's restart
                 # reconciliation halts the campaign. Before the record, so the
                 # record's `risk.state_hash` is the state `risk.json` holds.
-                self.risk.update_equity(float(mark.equity))
+                self.risk.update_equity(
+                    float(mark.equity), now=_equity_mark_time(self.clock.now_ns)
+                )
             self._append(
                 RecordKind.FUNDING,
                 minute_ns,
@@ -3438,7 +3446,7 @@ class DemoRunner:
             if equity is None:
                 return
             mark_ns = self.clock.now_ns
-            mark_at = datetime.fromtimestamp(mark_ns // 1_000_000_000, timezone.utc)
+            mark_at = _equity_mark_time(mark_ns)
             ledger.note_funding_evidence(
                 {
                     **slot,
@@ -4379,7 +4387,7 @@ class DemoRunner:
                 self._note_funding_risk_mark(int(booked["instant_ns"]))
         self._save_ledger()
         if state is not None and self._ledger_may_speak():
-            self.risk.update_equity(float(equity))
+            self.risk.update_equity(float(equity), now=_equity_mark_time(self.clock.now_ns))
         # The restart checks, run again on what the files now hold. A dispute
         # they find is held in memory -- as at any start -- and named in the
         # completion record; it is not written into the ledger.
@@ -5448,6 +5456,11 @@ def _inputs_hash(state: MarketState) -> str:
     from chimera.demo.rules import canonical_hash
 
     return canonical_hash(state.canonical())
+
+
+def _equity_mark_time(now_ns: int) -> datetime:
+    """Keep Aegis's UTC day from rounding up at the end of the last second."""
+    return datetime.fromtimestamp(now_ns // 1_000_000_000, timezone.utc)
 
 
 def _risk_hash(risk: RiskEngine) -> str:
