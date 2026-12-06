@@ -386,9 +386,11 @@ ledger's own per-side movement since the last recorded booking, and Aegis's
 guard proved from the slot's recorded prior. The per-side baseline includes
 completed legacy torn resolutions after the latest `FUNDING` totals. If the
 process also missed persisting the new equity to Aegis, the booked save
-contains the preceding Aegis hash and original mark time. Recovery verifies
-that hash and applies the saved mark at its original UTC time before writing
-the record. If the record already exists while the slot still stands, recovery
+contains both Aegis hashes for the transition and the original mark time.
+Recovery can apply the mark at its original UTC time, including the first
+mark of a new UTC day at unchanged equity. A retry after that mark reaches
+disk can verify the full resulting Aegis state before writing the record.
+If the record already exists while the slot still stands, recovery
 checks the exact logged equity, risk hash, and mark time before completing
 the pending mark and retiring the slot. No operator action is
 required and none exists; the record carries the settlement's own evidence and

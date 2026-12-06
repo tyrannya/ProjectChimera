@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from chimera.carry.accounting import ZERO, CarryError
+from chimera.recorder.events import MAX_CANONICAL_NS, MIN_CANONICAL_NS
 
 logger = logging.getLogger(__name__)
 
@@ -544,11 +545,8 @@ FUNDING_EVIDENCE_FIELDS: frozenset[str] = frozenset(
 def _funding_evidence(raw: Any) -> dict[str, Any] | None:
     """A version 4 ``funding_evidence`` value, validated; malformed is refused.
 
-    The economics (``rate``, ``mark_price``, ``quantity``) are carried as
-    strings and only their *shape* is checked here: they are DECIMALS, and the
-    re-evidence compares them against the recorder's own row and recomputes
-    the flow from them, so a value that lied would be caught there -- by
-    arithmetic, not by this loader.
+    The economics are finite decimal strings. Recovery checks the rate and price
+    against the recorder and compares the recomputed flow to the booked totals.
     """
     if raw is None:
         return None
@@ -576,6 +574,17 @@ def _funding_evidence(raw: Any) -> dict[str, Any] | None:
         value = raw[name]
         if not isinstance(value, str) or not value:
             raise LedgerError(f"funding_evidence holds a malformed value: {raw!r}")
+    try:
+        rate, mark_price, quantity = (
+            Decimal(raw[name]) for name in ("rate", "mark_price", "quantity")
+        )
+    except InvalidOperation as exc:
+        raise LedgerError(f"funding_evidence holds malformed decimals: {raw!r}") from exc
+    if (
+        not all(value.is_finite() for value in (rate, mark_price, quantity))
+        or min(mark_price, quantity) <= ZERO
+    ):
+        raise LedgerError(f"funding_evidence holds invalid decimals: {raw!r}")
     for name in ("um_minute_digest", "spot_minute_digest", "inputs_hash"):
         value = raw[name]
         if not isinstance(value, str) or not value:
@@ -584,11 +593,14 @@ def _funding_evidence(raw: Any) -> dict[str, Any] | None:
         mark = raw["risk_mark"]
         if (
             not isinstance(mark, Mapping)
-            or set(mark) != {"before_hash", "at_ns"}
-            or not isinstance(mark["before_hash"], str)
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", mark["before_hash"]) is None
+            or set(mark) - {"after_hash"} != {"before_hash", "at_ns"}
+            or any(
+                not isinstance(mark[key], str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", mark[key]) is None
+                for key in mark.keys() & {"before_hash", "after_hash"}
+            )
             or type(mark["at_ns"]) is not int
-            or mark["at_ns"] < 0
+            or not MIN_CANONICAL_NS <= mark["at_ns"] <= MAX_CANONICAL_NS
         ):
             raise LedgerError(f"funding_evidence holds a malformed risk mark: {mark!r}")
     return dict(raw)

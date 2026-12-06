@@ -609,6 +609,49 @@ def test_funding_recovered_after_midnight_matches_the_booking_day(
     assert (restarted.runner.log.log_dir / f"{NEXT_DAY}.ndjson").is_file()
 
 
+def test_zero_flow_funding_recovery_rolls_aegis_day_at_the_original_mark(
+    tmp_path, monkeypatch
+):
+    live = tmp_path / "live"
+    reference = tmp_path / "control"
+    flattened_under_the_switch(live)
+    twin_of(live, reference)
+    at_midnight = m(1440) * 1_000_000
+
+    def zero_rate_world(where):
+        harness = funding_world(where, through=DUE + 2, start=False)
+        settle_off_schedule(harness, "0", 0)
+        return harness
+
+    control = zero_rate_world(reference)
+    assert control.runner.start(now_ns=at_midnight) is RunnerState.HALT
+    expected = funding_block(control.records())[0]
+    assert expected["direction"] == "none"
+    assert control.runner.risk.state.day == NEXT_DAY
+
+    booking = zero_rate_world(live)
+    disarm = arm(monkeypatch, booking.runner, "after_ledger_save")
+    with pytest.raises(Killed):
+        booking.runner.start(now_ns=at_midnight)
+    disarm()
+    booking.runner.log.close()
+    before = stores(live)
+    assert before["risk"]["day"] == DAY
+    assert before["risk"]["equity"] == float(before["carry_ledger"]["last_equity"])
+
+    restarted = zero_rate_world(live)
+    assert restarted.runner.start(now_ns=m(1441) * 1_000_000) is RunnerState.HALT
+    assert restarted.runner.halt_reason == control.runner.halt_reason
+    assert_stores_match(live, reference)
+    assert funding_block(restarted.records()) == [expected]
+    for day in (DAY, NEXT_DAY):
+        assert (
+            daily_report(restarted.state_dir, day)["funding"]
+            == daily_report(control.state_dir, day)["funding"]
+        )
+    assert verify_log(restarted.runner.log.log_dir).ok
+
+
 @pytest.mark.parametrize("commit_record", [False, True])
 @pytest.mark.parametrize("booking_point", ["at_append", "after_ledger_save"])
 def test_a_second_death_inside_funding_recovery_is_idempotent(
@@ -680,6 +723,71 @@ def test_funding_recovery_preserves_a_risk_file_with_a_different_equity_hash(
     assert not funding_block(restarted.records())
     assert risk_file.read_bytes() == unverified
     assert stores(live)["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
+
+
+def test_funding_retry_requires_the_full_risk_mark_after_a_second_death(tmp_path, monkeypatch):
+    live = tmp_path / "live"
+    booking = funding_world(live, through=DUE + 2)
+    booking.runner.catch_up(now_ms=m(DUE - 1))
+    arm(monkeypatch, booking.runner, "at_append")
+    with pytest.raises(Killed):
+        booking.tick(m(DUE))
+    booking.runner.log.close()
+
+    retry = funding_world(live, through=DUE + 2, start=False)
+    append = retry.runner._append
+
+    def die_before_append(kind, minute_ns, payload):
+        if kind is RecordKind.FUNDING:
+            raise Killed
+        return append(kind, minute_ns, payload)
+
+    monkeypatch.setattr(retry.runner, "_append", die_before_append)
+    with pytest.raises(Killed):
+        retry.runner.start(now_ns=m(DUE + 1) * 1_000_000)
+    retry.runner.log.close()
+    reference = tmp_path / "control"
+    twin_of(live, reference)
+    control = funding_world(reference, through=DUE + 2, start=False)
+    control.runner.start(now_ns=m(DUE + 1) * 1_000_000)
+    assert len(funding_block(control.records())) == 1
+
+    risk_file = retry.state_dir / "risk.json"
+    snapshot = json.loads(risk_file.read_text(encoding="utf-8"))
+    assert snapshot["equity"] == float(stores(live)["carry_ledger"]["last_equity"])
+    snapshot["peak_equity"] += 1
+    risk_file.write_text(json.dumps(snapshot), encoding="utf-8")
+    unverified = risk_file.read_bytes()
+
+    restarted = funding_world(live, through=DUE + 2, start=False)
+    assert restarted.runner.start(now_ns=m(DUE + 1) * 1_000_000) is RunnerState.HALT
+    assert not funding_block(restarted.records())
+    assert risk_file.read_bytes() == unverified
+    assert stores(live)["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
+
+
+@pytest.mark.parametrize("quantity", ["oops", "NaN", "0"])
+def test_funding_recovery_refuses_a_malformed_quantity(tmp_path, monkeypatch, quantity):
+    live = tmp_path / "live"
+    flattened_under_the_switch(live)
+    booking = switch_world(live)
+    disarm = arm(monkeypatch, booking.runner, "after_ledger_save")
+    with pytest.raises(Killed):
+        booking.runner.start()
+    disarm()
+    booking.runner.log.close()
+
+    ledger_file = booking.state_dir / "carry_ledger.json"
+    saved = json.loads(ledger_file.read_text(encoding="utf-8"))
+    saved["funding_evidence"]["quantity"] = quantity
+    ledger_file.write_text(json.dumps(saved), encoding="utf-8")
+    unverified = ledger_file.read_bytes()
+
+    restarted = switch_world(live)
+    assert restarted.runner.start() is RunnerState.HALT
+    assert "funding_evidence" in restarted.runner.halt_reason
+    assert not funding_block(restarted.records())
+    assert ledger_file.read_bytes() == unverified
 
 
 @pytest.mark.parametrize("restart_after_midnight", [False, True])
