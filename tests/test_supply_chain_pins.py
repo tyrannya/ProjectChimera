@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,10 @@ LOCAL_USES_PREFIXES = ("./", "../")
 #: ``FROM`` operands that are not images: the empty base, and a reference back
 #: to a stage declared earlier in the same Dockerfile.
 NOT_AN_IMAGE = ("scratch",)
+DOCKER_FROM = re.compile(
+    r"^[ \t]*FROM[ \t]+(?:--\S+[ \t]+)*(\S+)(?:[ \t]+AS[ \t]+(\S+))?",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -96,9 +101,16 @@ def dockerfiles() -> list[Path]:
     )
 
 
-def compose_files() -> list[Path]:
-    """Every compose file in the checkout."""
-    return sorted(p for p in REPO.glob("docker-compose*.y*ml") if p.is_file())
+def compose_files(root: Path = REPO) -> list[Path]:
+    """Conventional Compose and override filenames throughout the checkout."""
+    return sorted(
+        p
+        for p in root.rglob("*compose*.y*ml")
+        if p.name.startswith(("compose", "docker-compose"))
+        and p.suffix in (".yml", ".yaml")
+        and ".git" not in p.parts
+        and p.is_file()
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -134,34 +146,27 @@ def unpinned_action_uses(text: str) -> list[str]:
     return bad
 
 
-def dockerfile_froms(text: str) -> list[str]:
-    """Every ``FROM`` operand in a Dockerfile, with flags and ``AS`` stripped."""
-    operands: list[str] = []
-    for m in re.finditer(r"^\s*FROM\s+(.*)$", text, re.MULTILINE | re.IGNORECASE):
-        words = [w for w in m.group(1).split() if not w.startswith("--")]
-        if words:
-            operands.append(words[0])
-    return operands
+def dockerfile_bases(text: str) -> Iterator[tuple[str, str | None]]:
+    """Yield each FROM reference and its optional stage alias in source order."""
+    instructions = re.sub(r"\\[ \t]*\r?\n[ \t]*", " ", text)
+    for match in DOCKER_FROM.finditer(instructions):
+        yield match[1], match[2]
 
 
 def unpinned_dockerfile_froms(text: str) -> list[str]:
     """The ``FROM`` operands that name a movable image.
 
-    A stage name declared earlier in the same file (``FROM x AS build`` then
-    ``FROM build``) is not an image and is skipped; so is ``scratch``.
+    A stage declared earlier in the file and scratch need no digest. A build
+    argument can override the Dockerfile default, so the digest must appear
+    in the FROM instruction even when the image name is configurable.
     """
-    stages = {
-        m.group(1).lower()
-        for m in re.finditer(r"^\s*FROM\s+.*\bAS\s+(\S+)", text, re.MULTILINE | re.IGNORECASE)
-    }
+    stages = set(NOT_AN_IMAGE)
     bad: list[str] = []
-    for ref in dockerfile_froms(text):
-        if ref.lower() in stages or ref.lower() in NOT_AN_IMAGE:
-            continue
-        if ref.startswith("$"):  # an ARG-driven base: pinned where the ARG is
-            continue
-        if not IMAGE_PIN.match(ref):
+    for ref, stage in dockerfile_bases(text):
+        if ref.lower() not in stages and not IMAGE_PIN.fullmatch(ref):
             bad.append(ref)
+        if stage is not None:
+            stages.add(stage.lower())
     return bad
 
 
@@ -210,7 +215,7 @@ def test_the_collectors_find_the_three_surfaces() -> None:
     files = dockerfiles()
     assert files, "no Dockerfiles found -- the FROM guard proves nothing"
     assert any(
-        dockerfile_froms(p.read_text(encoding="utf-8")) for p in files
+        next(dockerfile_bases(p.read_text(encoding="utf-8")), None) for p in files
     ), "no FROM operands found -- the matcher found nothing to judge"
 
     composes = compose_files()
@@ -321,8 +326,40 @@ def test_a_pinned_or_staged_from_is_allowed() -> None:
     """The other side: a digest, a build stage and ``scratch`` all pass."""
     text = (REPO / "deploy/docker/Dockerfile.recorder").read_text(encoding="utf-8")
     digest = "sha256:" + "0" * 64
-    staged = f"\nFROM python:3.11-slim@{digest} AS build\nFROM build\nFROM scratch\n"
+    staged = (
+        f"\nFROM python:3.11-slim@{digest} AS build\nFROM build\nFROM scratch\n"
+        f"FROM --platform=$BUILDPLATFORM \\\n    $BASE@{digest}\n"
+    )
     assert unpinned_dockerfile_froms(text + staged) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("ARG BASE=python:3.11-slim\nFROM ${BASE}", "${BASE}"),
+        ("ARG BASE=python:3.11-slim@sha256:" + "0" * 64 + "\nFROM $BASE", "$BASE"),
+        ("FROM alpine\nFROM python@sha256:" + "0" * 64 + " AS alpine", "alpine"),
+    ],
+)
+def test_from_requires_a_literal_pin_or_an_earlier_stage(text: str, expected: str) -> None:
+    assert unpinned_dockerfile_froms(text) == [expected]
+
+
+def test_compose_collectors_include_both_default_names_and_nested_overrides(
+    tmp_path: Path,
+) -> None:
+    names = (
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yml",
+        "local/compose.override.yaml",
+    )
+    for name in names:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("services: {planted: {image: python:3.11-slim}}\n", encoding="utf-8")
+    collected = {path.relative_to(tmp_path).as_posix() for path in compose_files(tmp_path)}
+    assert collected == set(names)
 
 
 @pytest.mark.parametrize("planted", ["prom/prometheus:v2.53.0", "prom/prometheus"])
