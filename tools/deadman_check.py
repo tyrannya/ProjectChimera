@@ -52,6 +52,7 @@ body says which host and which reason.
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import sys
 import time
@@ -225,6 +226,20 @@ def assess(
     ]
 
 
+def nonnegative_seconds(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("must be finite and non-negative")
+    return value
+
+
+def positive_seconds(raw: str) -> float:
+    value = nonnegative_seconds(raw)
+    if value == 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The CLI, as a factory.
 
@@ -248,13 +263,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-age-seconds",
-        type=float,
+        type=nonnegative_seconds,
         default=DEFAULT_MAX_AGE_S,
         help=f"a heartbeat older than this is stale (default {DEFAULT_MAX_AGE_S:.0f})",
     )
     parser.add_argument(
         "--future-tolerance-seconds",
-        type=float,
+        type=nonnegative_seconds,
         default=DEFAULT_FUTURE_TOLERANCE_S,
         help=(
             "a heartbeat stamped further than this into the future means the two "
@@ -263,7 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout-seconds",
-        type=float,
+        type=positive_seconds,
         default=DEFAULT_TIMEOUT_S,
         help=f"per-endpoint HTTP timeout (default {DEFAULT_TIMEOUT_S:.0f})",
     )

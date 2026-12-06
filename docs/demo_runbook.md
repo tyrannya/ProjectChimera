@@ -652,9 +652,10 @@ Confirm on `http://127.0.0.1:9103/metrics` that `chimera_demo_up` is 1, that
 minutes, and that `chimera_demo_heartbeat_timestamp` moves at least every 30
 seconds; and on
 `http://127.0.0.1:9102/metrics` that `chimera_recorder_up` is 1 for every
-stream. Both ports are bound on all interfaces by the Prometheus client and must
-be firewalled to the Prometheus host; the compose file publishes them on
-127.0.0.1 only.
+stream. Under systemd, both ports bind on all interfaces, so restrict them at
+the firewall to approved monitoring sources. Compose publishes the ports on
+the campaign host's loopback interface. See the off-host dead-man section for
+observer access.
 
 ## 3. Stop
 
@@ -1386,14 +1387,16 @@ python -m tools.deadman_check --recorder http://recorder-host:9102/metrics --run
 Exit 0 means both processes beat within 120 seconds — the same threshold the two
 Prometheus alerts use, asserted equal by the test suite so the two cannot drift
 apart. Exit 1 means at least one target is not *demonstrably* alive, and the
-reason is on stderr, one line per target:
+reason is on stderr, one line per target. Exit 2 means invalid arguments,
+including non-finite or negative heartbeat tolerances or a non-positive
+timeout.
 
 | verdict | what it means |
 |---|---|
 | `STALE` | the endpoint answered, the heartbeat is older than the threshold: wedged |
 | `UNREACHABLE` | nothing answered: the process, the port, or the whole host |
 | `NO_SUCH_SERIES` | something answered but publishes no heartbeat: not the endpoint we think it is, or a process that stopped publishing |
-| `CLOCK_DISAGREEMENT` | the heartbeat is stamped in the checker's future: age cannot be computed at all |
+| `CLOCK_DISAGREEMENT` | the heartbeat is stamped more than 30 seconds in the checker's future by default |
 
 Every one of those is reported as dead. A dead-man switch that stayed quiet
 because it could not reach the host would be a switch that works only when
@@ -1402,6 +1405,13 @@ VPS, a workstation, anything with a timer — and send the non-zero exit somewhe
 a person sees it. This tool deliberately has no notifier of its own: one would
 need a credential, and nothing in this runbook asks the campaign host to hold a
 credential it does not already need.
+
+For systemd, use metrics URLs on the campaign host's private network and allow
+the observer's source address through the metrics firewall. With Compose,
+keep the existing loopback bindings. Forward ports 9102 and 9103 from the
+campaign host's loopback interface over an approved SSH connection and point
+the observer at the corresponding local ports. Start and verify the check from
+the observer, and send non-zero exits to its alert destination.
 
 It touches no state directory, no ledger and no decision log, and it cannot
 resume, flatten or resolve anything. It reads two HTTP endpoints and exits.
@@ -1533,12 +1543,16 @@ directory that mattered. So the drill archives, restores and **compares**, in
 one invocation, and exits non-zero if the restored tree is not byte-identical:
 
 ```
-python -m tools.backup_drill --recorder-root /var/lib/chimera/data --state-dir /var/lib/chimera-demo --archive /backup/chimera-drill.tar.gz --restore-to /var/tmp/chimera-restore-drill
+python -m tools.backup_drill --recorder-root /var/lib/chimera/data --state-dir /var/lib/chimera-demo --archive "/backup/chimera-drill-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" --restore-to "/var/tmp/chimera-restore-drill-$(date -u +%Y%m%dT%H%M%SZ)"
 ```
 
-Exit 0 is a restore that was actually performed and checked, minutes ago, on
-this host. Exit 1 names what disagreed — a missing file, an extra one, or a
-differing SHA-256 — and says not to rely on the archive.
+Exit 0 means the restore was performed and verified on this host. Exit 1
+reports a failed drill, including a missing source or a difference in the
+restored files. Exit 2 reports invalid arguments or unsafe destinations. Use a
+new archive path and a new or empty scratch directory for each run. Keep both
+destinations separate from the source trees and from each other. Use
+destinations accessible only to the backup operator because the archive and
+the restored files contain runner state.
 
 Two roots, because after R1-n they belong to two different Unix accounts and
 they are the only durable state the demo has: the recorder's storage root (raw,
@@ -1560,8 +1574,8 @@ What it does not do, so that nobody discovers it mid-incident:
   somewhere would need a credential;
 * **it refuses to restore into production.** A `--restore-to` that is, contains,
   or sits inside either source root is rejected with exit 2 before anything is
-  written. That is the one mistake in this procedure that destroys the thing it
-  was meant to protect.
+  written. The drill also refuses to use nonempty scratch or overwrite an
+  existing archive.
 
 Run it on the engineering recorder root before the 72 h SOAK, and then on a
 timer — weekly is enough for a campaign measured in months, and every run that

@@ -52,8 +52,8 @@ WHAT IT DOES NOT DO, stated here rather than discovered during an incident:
   procedure that destroys the thing it was meant to protect.
 
 EXIT CODES: ``0`` archived, restored and verified identical; ``1`` the restore
-did not match, or a source was missing; ``2`` usage error, including an unsafe
-restore target.
+did not match, or the drill could not run; ``2`` usage error, including an unsafe
+restore target or archive destination.
 """
 
 from __future__ import annotations
@@ -70,6 +70,10 @@ from typing import Iterable, Sequence
 #: Read size for digesting. Large enough that a multi-GB recorder root does not
 #: turn into a syscall benchmark, small enough to stay off the heap.
 CHUNK = 1024 * 1024
+
+
+class UnsafeDestinationError(ValueError):
+    """An archive or restore destination the drill cannot safely use."""
 
 
 @dataclass(frozen=True)
@@ -114,11 +118,21 @@ def digest_tree(root: Path) -> dict[str, str]:
 
 
 def archive(sources: Iterable[Source], destination: Path) -> Path:
-    """Write a gzipped tar of every source root. Returns the archive path."""
+    """Write a new gzipped tar of every source root."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(destination, "w:gz") as tar:
-        for source in sources:
-            tar.add(source.path, arcname=source.arcname)
+    try:
+        output = destination.open("xb")
+    except FileExistsError as exc:
+        raise UnsafeDestinationError(
+            f"refusing to archive: the destination already exists ({destination})"
+        ) from exc
+    try:
+        with output, tarfile.open(fileobj=output, mode="w:gz") as tar:
+            for source in sources:
+                tar.add(source.path, arcname=source.arcname)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
     return destination
 
 
@@ -173,29 +187,71 @@ def unsafe_target(sources: Iterable[Source], target: Path) -> str | None:
     serious one: the extraction would write straight over the live tree, and a
     drill that can destroy production is not a drill.
     """
+    if target.is_symlink():
+        return f"the restore target is a symlink ({target})"
     target = target.resolve()
     for source in sources:
         root = source.path.resolve()
         if target == root:
             return f"the restore target is {source.label} itself ({root})"
-        if str(target).startswith(str(root) + os.sep):
+        if target.is_relative_to(root):
             return f"the restore target is inside {source.label} ({root})"
-        if str(root).startswith(str(target) + os.sep):
+        if root.is_relative_to(target):
             return (
                 f"the restore target contains {source.label} ({root}); extracting "
                 "there would write over the live tree"
             )
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        return f"the restore target must be an empty scratch directory ({target})"
+    return None
+
+
+def unsafe_archive(sources: Iterable[Source], destination: Path, target: Path) -> str | None:
+    """Why the drill cannot create an archive at this destination."""
+    if destination.exists() or destination.is_symlink():
+        return f"the destination already exists ({destination})"
+    destination = destination.resolve()
+    for source in sources:
+        if destination.is_relative_to(source.path.resolve()):
+            return f"the destination is inside {source.label} ({source.path})"
+    target = target.resolve()
+    if destination.is_relative_to(target) or target.is_relative_to(destination):
+        return f"the destination overlaps the restore target ({target})"
     return None
 
 
 def drill(sources: Sequence[Source], archive_path: Path, restore_to: Path) -> list[str]:
     """Archive, restore, compare. Returns the problems found, empty if clean."""
+    if reason := unsafe_target(sources, restore_to):
+        raise UnsafeDestinationError(f"refusing to restore: {reason}")
+    if reason := unsafe_archive(sources, archive_path, restore_to):
+        raise UnsafeDestinationError(f"refusing to archive: {reason}")
+
     missing = [s.label for s in sources if not s.path.is_dir()]
     if missing:
         return [f"{label}: source root does not exist" for label in missing]
-    archive(sources, archive_path)
-    restore(archive_path, restore_to)
-    return compare(sources, restore_to)
+
+    restore_to.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Reserve the scratch directory before archiving so a parallel drill cannot
+    # pass the same emptiness check and extract into it at the same time.
+    claim = restore_to / ".backup-drill"
+    try:
+        claim.mkdir()
+    except FileExistsError as exc:
+        raise UnsafeDestinationError(
+            f"refusing to restore: scratch directory is already in use ({restore_to})"
+        ) from exc
+    try:
+        if any(entry != claim for entry in restore_to.iterdir()):
+            raise UnsafeDestinationError(
+                f"refusing to restore: the restore target must be an empty scratch "
+                f"directory ({restore_to})"
+            )
+        archive(sources, archive_path)
+        restore(archive_path, restore_to)
+        return compare(sources, restore_to)
+    finally:
+        claim.rmdir()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -207,7 +263,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--recorder-root", type=Path, help="the recorder's storage root")
     parser.add_argument("--state-dir", type=Path, help="the runner's state directory")
-    parser.add_argument("--archive", type=Path, required=True, help="archive to write")
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        required=True,
+        help="a new archive outside the source and restore trees",
+    )
     parser.add_argument(
         "--restore-to",
         type=Path,
@@ -229,11 +290,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not sources:
         parser.error("give at least one of --recorder-root or --state-dir")
 
-    reason = unsafe_target(sources, args.restore_to)
-    if reason is not None:
-        parser.error(f"refusing to restore: {reason}")
-
-    problems = drill(sources, args.archive, args.restore_to)
+    try:
+        problems = drill(sources, args.archive, args.restore_to)
+    except UnsafeDestinationError as exc:
+        parser.error(str(exc))
+    except (OSError, tarfile.TarError) as exc:
+        print(f"BACKUP DRILL FAILED: {exc}", file=sys.stderr)
+        return 1
     if problems:
         print("BACKUP DRILL FAILED", file=sys.stderr)
         for problem in problems:

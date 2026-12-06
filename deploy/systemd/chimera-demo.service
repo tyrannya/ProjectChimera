@@ -87,7 +87,7 @@ UMask=0027
 #
 # prometheus_client.start_http_server binds 9103 on ALL interfaces and there is
 # no bind-address argument to narrow it, so the host must firewall the port to
-# the Prometheus host. The same is true of the recorder's 9102.
+# approved monitoring sources. The same is true of the recorder's 9102.
 ExecStart=/opt/chimera/.venv/bin/python -m tools.demo_run \
     --config /opt/chimera/conf/demo/pvc1.json \
     --root /var/lib/chimera/data \
@@ -150,6 +150,7 @@ MemoryDenyWriteExecute=true
 #   /var/lib/chimera-demo   this unit writes, the recorder cannot reach
 # Point the campaign configuration's `state_dir` at the second one.
 StateDirectory=chimera-demo
+StateDirectoryMode=0700
 
 StandardOutput=journal
 StandardError=journal

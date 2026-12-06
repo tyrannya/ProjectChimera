@@ -8,11 +8,8 @@ comparison, which is the same thing a corrupt archive, a partial write or a
 silently dropped file would produce -- and it is checkable without needing a
 genuinely broken tar.
 
-The unsafe-target guard gets its own section. It is the only part of this tool
-that can destroy something: an operator who points ``--restore-to`` at the live
-recorder root would have the drill extract over the data it was protecting. Both
-directions are tested, including the sibling-directory case that a naive string
-prefix check gets wrong.
+The destination checks keep both source trees, existing archives, and nonempty
+scratch directories out of the drill's write paths.
 
 Nothing here touches a real recorder root; every tree is built under
 ``tmp_path``.
@@ -251,11 +248,8 @@ def test_the_cli_refuses_to_drill_nothing(
     assert "at least one of" in capsys.readouterr().err
 
 
-def test_the_cli_exit_code_follows_the_comparison(
-    roots: tuple[list[Source], Path, Path], capsys: pytest.CaptureFixture[str]
-) -> None:
-    sources, archive_path, restore_to = roots
-    argv = [
+def backup_args(sources: list[Source], archive_path: Path, restore_to: Path) -> list[str]:
+    return [
         "--recorder-root",
         str(sources[0].path),
         "--state-dir",
@@ -265,18 +259,91 @@ def test_the_cli_exit_code_follows_the_comparison(
         "--restore-to",
         str(restore_to),
     ]
-    assert main(argv) == 0
+
+
+def test_the_cli_refuses_a_nonempty_scratch_before_archiving(
+    roots: tuple[list[Source], Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    sources, archive_path, restore_to = roots
+    restore_to.mkdir()
+    existing = restore_to / "notes.txt"
+    existing.write_bytes(b"keep this")
+    with pytest.raises(SystemExit) as exit_info:
+        main(backup_args(sources, archive_path, restore_to))
+    assert exit_info.value.code == 2
+    assert "empty" in capsys.readouterr().err
+    assert list(restore_to.iterdir()) == [existing]
+    assert existing.read_bytes() == b"keep this"
+    assert not archive_path.exists()
+
+
+def test_the_cli_preserves_an_existing_archive(
+    roots: tuple[list[Source], Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    sources, archive_path, restore_to = roots
+    archive(sources, archive_path)
+    original = archive_path.read_bytes()
+    with pytest.raises(SystemExit) as exit_info:
+        main(backup_args(sources, archive_path, restore_to))
+    assert exit_info.value.code == 2
+    assert "already exists" in capsys.readouterr().err
+    assert archive_path.read_bytes() == original
+    assert not restore_to.exists()
+
+
+@pytest.mark.parametrize("archive_parent", ["source", "restore"])
+def test_the_cli_rejects_archive_paths_inside_drill_trees(
+    roots: tuple[list[Source], Path, Path],
+    archive_parent: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sources, _archive_path, restore_to = roots
+    parent = sources[0].path if archive_parent == "source" else restore_to
+
+    def unexpected_archive(*_args):
+        pytest.fail("the CLI reached the archive writer with overlapping paths")
+
+    monkeypatch.setattr("tools.backup_drill.archive", unexpected_archive)
+    with pytest.raises(SystemExit) as exit_info:
+        main(backup_args(sources, parent / "new.tar.gz", restore_to))
+    assert exit_info.value.code == 2
+    assert "refusing to archive" in capsys.readouterr().err
+    assert not restore_to.exists()
+
+
+def test_archive_does_not_leave_an_incomplete_output(
+    roots: tuple[list[Source], Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources, archive_path, _restore_to = roots
+
+    def missing_input(*_args, **_kwargs):
+        raise OSError("input disappeared during archival")
+
+    monkeypatch.setattr("tarfile.TarFile.add", missing_input)
+    with pytest.raises(OSError, match="input disappeared"):
+        archive(sources, archive_path)
+    assert not archive_path.exists()
+
+
+def test_the_cli_exit_code_follows_the_comparison(
+    roots: tuple[list[Source], Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sources, archive_path, restore_to = roots
+    restore_to.mkdir()  # An existing empty scratch directory is allowed.
+    assert main(backup_args(sources, archive_path, restore_to)) == 0
     assert "backup drill passed" in capsys.readouterr().out
 
-    # And exit 1 when the restore does not match. A dirty scratch directory is
-    # the realistic way this happens: extraction adds files, it does not empty
-    # the target first, so yesterday's leftovers survive into today's restore
-    # and the restored tree is no longer this tree.
-    dirty = restore_to.parent / "dirty"
-    (dirty / "state-dir").mkdir(parents=True)
-    (dirty / "state-dir/leftover_from_yesterday.json").write_text("{}", encoding="utf-8")
-    assert main(argv[:-1] + [str(dirty)]) == 1
+    monkeypatch.setattr(
+        "tools.backup_drill.compare",
+        lambda _sources, _target: ["state-dir: risk.json restored with a different digest"],
+    )
+    second_archive = archive_path.with_name("second.tar.gz")
+    second_restore = restore_to.with_name("second-restore")
+    assert main(backup_args(sources, second_archive, second_restore)) == 1
     captured = capsys.readouterr().err
     assert "BACKUP DRILL FAILED" in captured
-    assert "leftover_from_yesterday.json is in the restore but not live" in captured
+    assert "risk.json restored with a different digest" in captured
     assert "Do not rely on it" in captured

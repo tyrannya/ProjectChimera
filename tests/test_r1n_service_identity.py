@@ -216,6 +216,13 @@ def test_the_runner_state_root_is_outside_the_checkout(demo: dict[str, list[str]
     assert not any(path.startswith("/opt/chimera") for path in paths)
 
 
+def test_systemd_creates_the_runner_state_directory_owner_only(
+    demo: dict[str, list[str]],
+) -> None:
+    assert demo["StateDirectory"] == ["chimera-demo"]
+    assert demo.get("StateDirectoryMode") == ["0700"]
+
+
 # --------------------------------------------------------------------------- #
 # negative controls -- planted onto the real parsed units
 # --------------------------------------------------------------------------- #

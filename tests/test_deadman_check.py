@@ -291,6 +291,70 @@ def test_the_cli_exit_code_follows_the_verdict(
     assert "STALE" in captured.err
 
 
+@pytest.mark.parametrize(
+    "flag", ["--max-age-seconds", "--future-tolerance-seconds", "--timeout-seconds"]
+)
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-0.5"])
+def test_the_cli_rejects_invalid_seconds_before_requesting_metrics(
+    flag: str,
+    value: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unexpected_fetch(*_args, **_kwargs):
+        pytest.fail("invalid options should be rejected before requesting metrics")
+
+    monkeypatch.setattr("tools.deadman_check.fetch_text", unexpected_fetch)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--recorder", RECORDER.url, f"{flag}={value}"])
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert flag in error
+    assert "finite" in error
+
+
+def test_the_cli_requires_a_positive_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unexpected_fetch(*_args, **_kwargs):
+        pytest.fail("a zero timeout should be rejected before requesting metrics")
+
+    monkeypatch.setattr("tools.deadman_check.fetch_text", unexpected_fetch)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--recorder", RECORDER.url, "--timeout-seconds", "0"])
+    assert exit_info.value.code == 2
+    assert "positive" in capsys.readouterr().err
+
+
+def test_the_cli_applies_a_custom_timeout_and_zero_future_tolerance(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("tools.deadman_check.time.time", lambda: NOW)
+    timeouts: list[float] = []
+
+    def fetch(_url: str, *, timeout_s: float) -> str:
+        timeouts.append(timeout_s)
+        return exposition(RECORDER_SERIES, str(NOW + 0.5))
+
+    monkeypatch.setattr("tools.deadman_check.fetch_text", fetch)
+    assert main(["--recorder", RECORDER.url, "--timeout-seconds", "0.5"]) == 0
+    assert (
+        main(
+            [
+                "--recorder",
+                RECORDER.url,
+                "--future-tolerance-seconds",
+                "0",
+                "--timeout-seconds",
+                "0.5",
+            ]
+        )
+        == 1
+    )
+    assert timeouts == [0.5, 0.5]
+    assert "CLOCK_DISAGREEMENT" in capsys.readouterr().err
+
+
 def test_the_default_threshold_matches_the_prometheus_alerts() -> None:
     """120 s here and 120 s in conf/alerts_demo.yml, asserted rather than hoped.
 
