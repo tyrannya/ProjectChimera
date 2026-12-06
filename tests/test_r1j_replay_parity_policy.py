@@ -137,9 +137,18 @@ M1 = "2026-09-19T00:01:00+00:00"
 M2 = "2026-09-19T00:02:00+00:00"
 
 
-@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize(
+    "crash",
+    [
+        "before_reconciliation",
+        "after_reconciliation",
+        "after_startup",
+        "after_recovery",
+        "torn_startup",
+    ],
+)
 def test_periodic_reconciliation_cadence_survives_an_append_boundary(
-    tmp_path, monkeypatch, committed
+    tmp_path, monkeypatch, crash
 ):
     class ProcessStopped(BaseException):
         pass
@@ -149,6 +158,7 @@ def test_periodic_reconciliation_cadence_survives_an_append_boundary(
     count = 124
     replay_with_actions(reference.runner, first, first + (count - 1) * 60_000)
     expected = reference.records()
+    reference.runner.log.close()
     periodic = [
         row["minute"]
         for row in expected
@@ -156,6 +166,7 @@ def test_periodic_reconciliation_cadence_survives_an_append_boundary(
     ]
     assert len(periodic) >= 2
     affected = int(datetime.fromisoformat(periodic[0]).timestamp() * 1000)
+    committed = crash != "before_reconciliation"
 
     live = build(tmp_path / "live")
     live.run((affected - first) // 60_000)
@@ -173,9 +184,33 @@ def test_periodic_reconciliation_cadence_survives_an_append_boundary(
         live.tick(affected)
     live.runner.log.close()
 
+    if crash in ("after_startup", "after_recovery"):
+        retry = build(tmp_path / "live", start=False)
+        retry_append = retry.runner._append
+        interrupted_kind = (
+            RecordKind.STARTUP if crash == "after_startup" else RecordKind.RECOVERY
+        )
+
+        def stop_during_startup(kind, minute_ns, payload):
+            written = retry_append(kind, minute_ns, payload)
+            if kind is interrupted_kind:
+                raise ProcessStopped
+            return written
+
+        monkeypatch.setattr(retry.runner, "_append", stop_during_startup)
+        with pytest.raises(ProcessStopped):
+            retry.runner.start()
+        retry.runner.log.close()
+    elif crash == "torn_startup":
+        tail = sorted(live.runner.log.log_dir.glob("*.ndjson"))[-1]
+        with tail.open("ab") as handle:
+            handle.write(b'{"kind":"STARTUP"')
+
     restarted = build(tmp_path / "live")
     restarted.run(count - (restarted.first_minute_ms() - first) // 60_000)
     actual = restarted.records()
+    restarted.runner.log.close()
+    assert sum(row["kind"] == "DECISION" for row in actual) == count - int(committed)
     assert [
         row["minute"]
         for row in actual
