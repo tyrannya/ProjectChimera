@@ -611,3 +611,7 @@ declares otherwise, the same for confirmatory, and a block cited as a result whe
 the verifier marked it `INVALID`. No artifact here declares a deciding class
 today — the only recorder contract that could carry a boundary has
 `prospective_from: null`, so nothing has been recorded at or after one.
+
+New artifact directories declare their §37.1 class in `manifest.json` under
+`evidence_class`. The validity verifier also records `block_status` in the
+block's manifest. The governance checks read that manifest exclusively.

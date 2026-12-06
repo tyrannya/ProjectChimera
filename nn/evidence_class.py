@@ -130,6 +130,7 @@ RECORDER_CLASS_EQUIVALENTS: dict[str, str] = {"engineering": ENGINEERING}
 
 #: The field, under the name §37.1 gives it.
 EVIDENCE_CLASS_KEY = "evidence_class"
+MANIFEST_NAME = "manifest.json"
 
 
 def normalise(raw: object) -> str | None:
@@ -155,27 +156,18 @@ def is_deciding(label: str | None) -> bool:
     return label in DECIDING_CLASSES
 
 
-def declared_class(directory: Path) -> str | None:
-    """The §37.1 class an artifact directory declares, or ``None``.
+def _read_manifest(directory: Path) -> dict[str, object]:
+    """Read governance metadata without opening the artifact's outputs."""
+    try:
+        payload = json.loads((Path(directory) / MANIFEST_NAME).read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
-    Read from the JSON the run wrote, under the same key and by the same
-    first-match rule ``tools.freeze_evidence.evidence_class_of`` uses, so that
-    one directory does not answer two different questions depending on which
-    tool asked. Unreadable and non-object JSON is skipped rather than raising:
-    this is a check over a tree someone else wrote, and a malformed file is a
-    directory that declares nothing, not a crash.
-    """
-    directory = Path(directory)
-    if not directory.is_dir():
-        return None
-    for path in sorted(directory.glob("*.json")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        if isinstance(payload, dict) and EVIDENCE_CLASS_KEY in payload:
-            return normalise(payload[EVIDENCE_CLASS_KEY])
-    return None
+
+def declared_class(directory: Path) -> str | None:
+    """The §37.1 class declared by this artifact's manifest."""
+    return normalise(_read_manifest(directory).get(EVIDENCE_CLASS_KEY))
 
 
 def deciding_artifacts(root: Path) -> dict[str, str]:
@@ -298,19 +290,10 @@ def _citations(text: str, patterns: tuple[str, ...]) -> list[tuple[str, str]]:
 
 
 def declared_block_status(directory: Path) -> str | None:
-    """The validity verdict a block directory carries, or ``None``."""
-    directory = Path(directory)
-    if not directory.is_dir():
-        return None
-    for path in sorted(directory.glob("*.json")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        if isinstance(payload, dict) and BLOCK_STATUS_KEY in payload:
-            value = payload[BLOCK_STATUS_KEY]
-            if isinstance(value, str) and value.strip() in BLOCK_STATUSES:
-                return value.strip()
+    """The validity verdict declared by the block's manifest."""
+    value = _read_manifest(directory).get(BLOCK_STATUS_KEY)
+    if isinstance(value, str) and value.strip() in BLOCK_STATUSES:
+        return value.strip()
     return None
 
 

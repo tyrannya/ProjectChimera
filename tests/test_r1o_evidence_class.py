@@ -199,10 +199,10 @@ DOCS = ("doc.md",)
 
 
 def write_artifact(root: Path, relative: str, payload: dict[str, object]) -> Path:
-    """One artifact directory carrying one JSON, under ``root``."""
+    """One artifact directory carrying a governance manifest."""
     directory = root / relative
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "aggregate.json").write_text(json.dumps(payload), encoding="utf-8")
+    (directory / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
     return directory
 
 
@@ -328,13 +328,36 @@ def test_malformed_and_missing_declare_nothing(tmp_path: Path) -> None:
     """A check over a tree someone else wrote does not crash on a bad file."""
     broken = tmp_path / "artifacts/broken"
     broken.mkdir(parents=True)
-    (broken / "a.json").write_text("{not json", encoding="utf-8")
+    (broken / "manifest.json").write_text("{not json", encoding="utf-8")
     assert declared_class(broken) is None
     assert declared_class(tmp_path / "artifacts/absent") is None
 
     empty = tmp_path / "artifacts/empty"
     empty.mkdir(parents=True)
     assert declared_class(empty) is None
+
+
+def test_only_the_manifest_can_declare_a_class_or_block_status(tmp_path: Path) -> None:
+    directory = tmp_path / "artifacts" / "block"
+    directory.mkdir(parents=True)
+    (directory / "a.json").write_text(
+        json.dumps({EVIDENCE_CLASS_KEY: PROSPECTIVE, BLOCK_STATUS_KEY: VALID}),
+        encoding="utf-8",
+    )
+    assert declared_class(directory) is None
+    assert declared_block_status(directory) is None
+
+    (directory / "manifest.json").write_text(
+        json.dumps({EVIDENCE_CLASS_KEY: ENGINEERING, BLOCK_STATUS_KEY: INVALID}),
+        encoding="utf-8",
+    )
+    assert declared_class(directory) == ENGINEERING
+    assert declared_block_status(directory) == INVALID
+
+    write_doc(tmp_path, "artifacts/block/a.json is prospective evidence.")
+    assert len(citation_problems(tmp_path, DOCS)) == 1
+    write_doc(tmp_path, "artifacts/block/a.json is the result.")
+    assert len(citation_problems(tmp_path, DOCS)) == 1
 
 
 # --------------------------------------------------------------------------- #
