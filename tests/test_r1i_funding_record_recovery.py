@@ -823,9 +823,12 @@ def test_funding_recovery_refuses_a_malformed_quantity(tmp_path, monkeypatch, qu
     assert ledger_file.read_bytes() == unverified
 
 
-@pytest.mark.parametrize("restart_after_midnight", [False, True])
+@pytest.mark.parametrize(
+    ("restart_after_midnight", "contradictory_proof"),
+    [(False, False), (True, False), (False, True)],
+)
 def test_committed_funding_keeps_its_pending_equity_mark_across_restarts(
-    tmp_path, monkeypatch, restart_after_midnight
+    tmp_path, monkeypatch, restart_after_midnight, contradictory_proof
 ):
     live = tmp_path / "live"
     booking = funding_world(live, through=DUE + 2)
@@ -847,6 +850,23 @@ def test_committed_funding_keeps_its_pending_equity_mark_across_restarts(
     expected_equity = float(before["carry_ledger"]["last_equity"])
     assert before["risk"]["equity"] != expected_equity
     assert len(funding_block(booking.records())) == 1
+
+    if contradictory_proof:
+        ledger_file = booking.state_dir / "carry_ledger.json"
+        saved = before["carry_ledger"]
+        mark = saved["funding_evidence"]["risk_mark"]
+        assert mark["before_hash"] != mark["after_hash"]
+        mark["after_hash"] = mark["before_hash"]
+        ledger_file.write_text(json.dumps(saved), encoding="utf-8")
+        unverified = ledger_file.read_bytes()
+
+        rejected = funding_world(live, through=DUE + 2, start=False)
+        assert rejected.runner.start() is RunnerState.HALT
+        assert "funding_evidence_unverifiable" in rejected.runner.halt_reason
+        assert ledger_file.read_bytes() == unverified
+        assert rejected.runner.risk.state.equity == before["risk"]["equity"]
+        assert len(funding_block(rejected.records())) == 1
+        return
 
     for _ in range(2):
         restarted = funding_world(live, through=DUE + 2, start=False)
