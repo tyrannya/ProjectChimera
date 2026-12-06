@@ -252,10 +252,7 @@ RESULT_CITATION_PATTERNS: tuple[str, ...] = (
     r"its result",
 )
 
-#: Words that turn any claim above into its denial. Checked anywhere on the
-#: line rather than only before the claim: in these documents the denial often
-#: trails it ("prospective evidence: none"), and a guard that refuses a true
-#: sentence gets loosened until it refuses nothing.
+#: Words introducing a denial before the claim in the same clause.
 NEGATORS: tuple[str, ...] = (
     r"\bno\b",
     r"\bnot\b",
@@ -278,14 +275,18 @@ def _negated(line: str) -> bool:
 
 def _citations(text: str, patterns: tuple[str, ...]) -> list[tuple[str, str]]:
     """Every (artifact path, line) where the line affirmatively makes the claim."""
+    claim_pattern = re.compile("|".join(patterns), re.IGNORECASE)
     found: list[tuple[str, str]] = []
     for line in text.splitlines():
-        if not any(re.search(p, line, re.IGNORECASE) for p in patterns):
-            continue
-        if _negated(line):
-            continue
-        for path in re.findall(ARTIFACT_PATH, line):
-            found.append((path, " ".join(line.split())))
+        for clause in re.split(r"(?<=[.!?;])\s+", line):
+            for claim in claim_pattern.finditer(clause):
+                if _negated(clause[: claim.start()]) or re.match(
+                    r"\s*[:=]\s*(?:no|none)\b", clause[claim.end() :], re.IGNORECASE
+                ):
+                    continue
+                for path in re.findall(ARTIFACT_PATH, clause):
+                    found.append((path, " ".join(clause.split())))
+                break
     return found
 
 

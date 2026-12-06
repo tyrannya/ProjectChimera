@@ -468,6 +468,22 @@ def test_a_denial_is_not_a_claim(tmp_path: Path, line: str) -> None:
     assert citation_problems(tmp_path, DOCS) == []
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "artifacts/x is prospective evidence with no fees omitted.",
+        "No additional fee applies; artifacts/x is prospective evidence.",
+        "We found no fee omissions. artifacts/x is prospective evidence.",
+    ],
+)
+def test_an_unrelated_negation_does_not_hide_an_affirmative_citation(
+    tmp_path: Path, line: str
+) -> None:
+    write_artifact(tmp_path, "artifacts/x", {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_doc(tmp_path, line)
+    assert len(citation_problems(tmp_path, DOCS)) == 1
+
+
 def test_the_sentences_the_real_documents_actually_contain_still_pass() -> None:
     """A regression guard on the measured phrases, not on my memory of them."""
     from nn.research_state import FRONT_DOOR_DOCUMENTS
