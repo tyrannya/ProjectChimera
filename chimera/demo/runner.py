@@ -1032,9 +1032,8 @@ class DemoRunner:
 
         **States, and what each may do.** The slot's instant is:
 
-        * in the log's FUNDING records -- the record is committed and only the
-          slot's retirement lagged; the slot is cleared and nothing else is
-          written;
+        * in the log's FUNDING records -- the record is committed. A pending
+          equity mark is completed from that record before the slot retires;
         * not on this ledger and not on the executor -- a pre-booking death
           left a dangling intent; it is forgotten, and the owed entry still
           on disk is what the next booking works from;
@@ -1073,8 +1072,30 @@ class DemoRunner:
                 f"question ({self._ledger_state_complaint()}), so its evidence slot "
                 "may not be written into the journal"
             )
-        if self._log_holds_funding(instant_ns):
-            # The record is committed; only the slot's retirement lagged.
+        recorded = self._funding_record(instant_ns)
+        if recorded is not None:
+            if pending_funding_equity_mark(self.risk, ledger):
+                mark = slot["risk_mark"]
+                equity = ledger.state.last_equity
+                risk = recorded.get("risk")
+                effect = recorded.get("ledger_effect")
+                if (
+                    instant_ns not in self.position.booked_settlement_instants()
+                    or equity is None
+                    or not isinstance(risk, Mapping)
+                    or risk.get("state_hash") != mark["before_hash"]
+                    or risk.get("hash_policy") != RISK_HASH_POLICY
+                    or recorded.get("runner_now_ns") != mark["at_ns"]
+                    or not isinstance(effect, Mapping)
+                    or effect.get("equity") != str(equity)
+                ):
+                    return (
+                        "funding_evidence_unverifiable: the committed FUNDING record "
+                        "does not corroborate the pending equity mark"
+                    )
+                problem = self._complete_funding_equity_mark(equity, mark["at_ns"])
+                if problem is not None:
+                    return problem
             if ledger.clear_funding_evidence(instant_ns):
                 self._save_ledger()
             return None
@@ -1232,14 +1253,9 @@ class DemoRunner:
                     "funding_evidence_unverifiable: the carry ledger's equity differs from "
                     "Aegis and the evidence slot does not prove an interrupted equity mark"
                 )
-            marked_at = slot["risk_mark"]["at_ns"]
-            if marked_at > self.clock.now_ns:
-                return (
-                    "funding_evidence_unverifiable: "
-                    "the equity mark is ahead of the decision clock"
-                )
-            booked_at = datetime.fromtimestamp(marked_at // 1_000_000_000, timezone.utc)
-            self.risk.update_equity(float(equity), now=booked_at)
+            problem = self._complete_funding_equity_mark(equity, slot["risk_mark"]["at_ns"])
+            if problem is not None:
+                return problem
         from types import SimpleNamespace
 
         payload = self._funding_payload(
@@ -1264,6 +1280,13 @@ class DemoRunner:
             "the ledger's per-side totals",
             instant_ns,
         )
+        return None
+
+    def _complete_funding_equity_mark(self, equity: Decimal, marked_at: int) -> str | None:
+        if marked_at > self.clock.now_ns:
+            return "funding_evidence_unverifiable: the mark is ahead of the decision clock"
+        booked_at = datetime.fromtimestamp(marked_at // 1_000_000_000, timezone.utc)
+        self.risk.update_equity(float(equity), now=booked_at)
         return None
 
     def _unrecorded_settlement_complaint(self) -> str | None:
@@ -1311,8 +1334,8 @@ class DemoRunner:
             "the halt stands and the operator adjudicates from the files"
         )
 
-    def _log_holds_funding(self, instant_ns: int) -> bool:
-        """Whether the verified log already holds the settlement's FUNDING record."""
+    def _funding_record(self, instant_ns: int) -> Mapping[str, Any] | None:
+        """Find the settlement's FUNDING record in the verified log."""
         for record in self._log_records():
             if record.get("kind") != RecordKind.FUNDING.value:
                 continue
@@ -1320,8 +1343,8 @@ class DemoRunner:
             if isinstance(funding, Mapping) and funding.get("settlement_instant_ns") == (
                 int(instant_ns)
             ):
-                return True
-        return False
+                return record
+        return None
 
     def _last_funding_totals(self, pending_instant_ns: int) -> tuple[Decimal, Decimal]:
         """The last running totals plus any later, completed legacy re-books."""

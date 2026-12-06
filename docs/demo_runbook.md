@@ -388,7 +388,9 @@ completed legacy torn resolutions after the latest `FUNDING` totals. If the
 process also missed persisting the new equity to Aegis, the booked save
 contains the preceding Aegis hash and original mark time. Recovery verifies
 that hash and applies the saved mark at its original UTC time before writing
-the record. No operator action is
+the record. If the record already exists while the slot still stands, recovery
+checks the exact logged equity, risk hash, and mark time before completing
+the pending mark and retiring the slot. No operator action is
 required and none exists; the record carries the settlement's own evidence and
 its `runner_now_ns` is the recovery start's, which is what a restart's records
 always carry. Three halts name what the step refused, and none has a clearing

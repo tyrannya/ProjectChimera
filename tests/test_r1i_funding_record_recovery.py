@@ -680,3 +680,42 @@ def test_funding_recovery_preserves_a_risk_file_with_a_different_equity_hash(
     assert not funding_block(restarted.records())
     assert risk_file.read_bytes() == unverified
     assert stores(live)["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
+
+
+@pytest.mark.parametrize("restart_after_midnight", [False, True])
+def test_committed_funding_keeps_its_pending_equity_mark_across_restarts(
+    tmp_path, monkeypatch, restart_after_midnight
+):
+    live = tmp_path / "live"
+    booking = funding_world(live, through=DUE + 2)
+    booking.runner.catch_up(now_ms=m(DUE - 1))
+    append = booking.runner._append
+
+    def die_after_commit(kind, minute_ns, payload):
+        result = append(kind, minute_ns, payload)
+        if kind is RecordKind.FUNDING:
+            raise Killed
+        return result
+
+    monkeypatch.setattr(booking.runner, "_append", die_after_commit)
+    with pytest.raises(Killed):
+        booking.tick(m(DUE))
+    booking.runner.log.close()
+    before = stores(live)
+    assert before["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
+    expected_equity = float(before["carry_ledger"]["last_equity"])
+    assert before["risk"]["equity"] != expected_equity
+    assert len(funding_block(booking.records())) == 1
+
+    for _ in range(2):
+        restarted = funding_world(live, through=DUE + 2, start=False)
+        now_ns = m(1440) * 1_000_000 if restart_after_midnight else None
+        assert (
+            restarted.runner.start(now_ns=now_ns) is RunnerState.READY
+        ), restarted.runner.halt_reason
+        assert not restarted.runner.risk.continuity_disputed
+        assert restarted.runner.risk.state.equity == expected_equity
+        assert restarted.runner.risk.state.day == DAY
+        assert len(funding_block(restarted.records())) == 1
+        assert verify_log(restarted.runner.log.log_dir).ok
+        restarted.runner.shutdown("restart without processing another minute")
