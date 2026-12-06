@@ -51,6 +51,7 @@ from chimera.carry.ledger import CarryLedger, LoadOutcome
 from chimera.demo.config import COUNT_LIMITS, DemoConfig, DemoLimits
 from chimera.demo.risk_continuity import assess_risk_continuity, risk_state_hash
 from chimera.persistence import raise_persistence_failure
+from chimera.recorder.events import utc_day
 from chimera.risk import RiskEngine, RiskLimits, RiskStateLoad
 
 
@@ -323,10 +324,15 @@ def pending_funding_equity_mark(engine: RiskEngine, ledger: CarryLedger) -> bool
     if slot is None or slot["instant_ns"] not in state.settled or state.last_equity is None:
         return False
     mark = slot.get("risk_mark")
+    if mark is None or mark["before_hash"] != risk_state_hash(engine.snapshot()):
+        return False
+    if "after_hash" in mark:
+        return mark["after_hash"] != mark["before_hash"]
     return (
-        mark is not None
-        and float(state.last_equity) != engine.state.equity
-        and mark["before_hash"] == risk_state_hash(engine.snapshot())
+        float(state.last_equity) != engine.state.equity
+        # Aegis resets the daily loss baseline at its first positive-equity
+        # mark of the new UTC day, even when the dollar figure is unchanged.
+        or (state.last_equity > 0 and engine.state.day != utc_day(mark["at_ns"]))
     )
 
 

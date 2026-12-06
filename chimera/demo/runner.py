@@ -1093,7 +1093,7 @@ class DemoRunner:
                         "funding_evidence_unverifiable: the committed FUNDING record "
                         "does not corroborate the pending equity mark"
                     )
-                problem = self._complete_funding_equity_mark(equity, mark["at_ns"])
+                problem = self._complete_funding_equity_mark(equity, mark)
                 if problem is not None:
                     return problem
             if ledger.clear_funding_evidence(instant_ns):
@@ -1245,17 +1245,24 @@ class DemoRunner:
                 "and no equity it ever valued, so the record's ledger_effect has "
                 "nothing truthful to quote"
             )
-        if float(equity) != self.risk.state.equity:
-            if not pending_funding_equity_mark(self.risk, ledger):
-                if is_equity_reconciliation_halt(self.risk.state.halt_reason):
-                    return self.risk.state.halt_reason
+        mark = slot.get("risk_mark")
+        if mark is not None and "after_hash" in mark:
+            if _risk_hash(self.risk) not in (mark["before_hash"], mark["after_hash"]):
                 return (
-                    "funding_evidence_unverifiable: the carry ledger's equity differs from "
-                    "Aegis and the evidence slot does not prove an interrupted equity mark"
+                    "funding_evidence_unverifiable: current Aegis state matches "
+                    "neither side of the booked equity mark"
                 )
-            problem = self._complete_funding_equity_mark(equity, slot["risk_mark"]["at_ns"])
+        if pending_funding_equity_mark(self.risk, ledger):
+            problem = self._complete_funding_equity_mark(equity, mark)
             if problem is not None:
                 return problem
+        elif float(equity) != self.risk.state.equity:
+            if is_equity_reconciliation_halt(self.risk.state.halt_reason):
+                return self.risk.state.halt_reason
+            return (
+                "funding_evidence_unverifiable: the carry ledger's equity differs from "
+                "Aegis and the evidence slot does not prove an interrupted equity mark"
+            )
         from types import SimpleNamespace
 
         payload = self._funding_payload(
@@ -1282,10 +1289,21 @@ class DemoRunner:
         )
         return None
 
-    def _complete_funding_equity_mark(self, equity: Decimal, marked_at: int) -> str | None:
+    def _complete_funding_equity_mark(
+        self, equity: Decimal, mark: Mapping[str, Any]
+    ) -> str | None:
+        marked_at = mark["at_ns"]
         if marked_at > self.clock.now_ns:
             return "funding_evidence_unverifiable: the mark is ahead of the decision clock"
         booked_at = datetime.fromtimestamp(marked_at // 1_000_000_000, timezone.utc)
+        expected = mark.get("after_hash")
+        if expected is not None and expected != risk_state_hash(
+            self.risk.equity_mark_snapshot(float(equity), booked_at)
+        ):
+            return (
+                "funding_evidence_unverifiable: the ledger equity and mark time "
+                "do not reproduce the saved Aegis state"
+            )
         self.risk.update_equity(float(equity), now=booked_at)
         return None
 
@@ -1957,6 +1975,16 @@ class DemoRunner:
         verdict = self._risk_continuity
         if not verdict.disputed:
             return False
+        slot = self.position.ledger.state.funding_evidence
+        if slot is not None and slot["instant_ns"] in self.position.ledger.state.settled:
+            mark = slot.get("risk_mark")
+            if (
+                mark is not None
+                and "after_hash" in mark
+                and self._funding_record(slot["instant_ns"]) is None
+                and _risk_hash(self.risk) not in (mark["before_hash"], mark["after_hash"])
+            ):
+                return True
         if verdict.crash_transition:
             return False
         return not (verdict.crash_could_explain and triage is not None)
@@ -3407,12 +3435,20 @@ class DemoRunner:
         ledger = self.position.ledger
         slot = ledger.state.funding_evidence
         if slot is not None and slot["instant_ns"] == instant_ns:
+            equity = ledger.state.last_equity
+            if equity is None:
+                return
+            mark_ns = self.clock.now_ns
+            mark_at = datetime.fromtimestamp(mark_ns // 1_000_000_000, timezone.utc)
             ledger.note_funding_evidence(
                 {
                     **slot,
                     "risk_mark": {
                         "before_hash": _risk_hash(self.risk),
-                        "at_ns": self.clock.now_ns,
+                        "after_hash": risk_state_hash(
+                            self.risk.equity_mark_snapshot(float(equity), mark_at)
+                        ),
+                        "at_ns": mark_ns,
                     },
                 }
             )
