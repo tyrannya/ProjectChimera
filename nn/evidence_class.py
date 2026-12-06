@@ -46,8 +46,11 @@ a soak log rather than eligibility for real money.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
+from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 # --------------------------------------------------------------------------- #
 # 37.1: the governance classes
@@ -206,11 +209,23 @@ def deciding_artifacts(root: Path) -> dict[str, str]:
 #: writing it during the first campaign it would govern.
 BLOCK_STATUS_KEY = "block_status"
 
-#: An artifact path, as a document writes one. Matching the path and the claim
-#: on the SAME LINE is deliberate: these documents are markdown, their claims
-#: live in table rows and bullets at least as often as in sentences, and a
-#: sentence splitter over a table produces windows that span unrelated rows.
-ARTIFACT_PATH = r"artifacts/[A-Za-z0-9_./-]+"
+#: Front-door documents use both Markdown links and bare repository paths.
+ARTIFACT_PATH = r"(?<![\w/])artifacts/[A-Za-z0-9_./-]+"
+MARKDOWN_DESTINATION = r"<[^>\n]+>|[^\s)]+"
+REFERENCE_DEFINITION = re.compile(
+    rf"^ {{0,3}}\[([^\]]+)\]:\s*({MARKDOWN_DESTINATION})(?:\s+.*)?$"
+)
+CITATION_TOKEN = re.compile(
+    rf"\[(?P<label>[^\[\]\n]+)\]"
+    rf"(?:\(\s*(?P<destination>{MARKDOWN_DESTINATION})(?:\s+[^)]+)?\s*\)"
+    rf"|\[(?P<reference>[^\]\n]*)\])?"
+    rf"|(?P<bare>{ARTIFACT_PATH})"
+)
+CITATION_MARKER = re.compile(r"\x00(\d+)\x00")
+MARKDOWN_ROW = re.compile(r"^\s*(?:\||#{1,6}\s)")
+MARKDOWN_ITEM = re.compile(r"^\s*(?:[-+*]\s|\d+[.)]\s|>\s)")
+MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+EMPHASIS = re.compile(r"(?<!\w)[*_]{1,3}(?=\S)|(?<=\S)[*_]{1,3}(?!\w)")
 
 #: How a document may *not* describe an artifact that is not PROSPECTIVE. Each
 #: entry is an affirmative claim that the cited artifact IS prospective
@@ -273,21 +288,130 @@ def _negated(line: str) -> bool:
     return any(re.search(pattern, line, re.IGNORECASE) for pattern in NEGATORS)
 
 
-def _citations(text: str, patterns: tuple[str, ...]) -> list[tuple[str, str]]:
-    """Every (artifact path, line) where the line affirmatively makes the claim."""
+def _reference_key(label: str) -> str:
+    return " ".join(label.split()).casefold()
+
+
+def _markdown_blocks(text: str) -> tuple[list[str], dict[str, str]]:
+    """Keep wrapped prose together and table rows and list items separate."""
+    blocks: list[str] = []
+    paragraph: list[str] = []
+    references: dict[str, str] = {}
+    fence = ""
+    for line in (*text.splitlines(), ""):
+        fence_match = MARKDOWN_FENCE.match(line)
+        if fence:
+            if (
+                fence_match
+                and line.strip() == fence_match[1]
+                and line.strip().startswith(fence)
+            ):
+                fence = ""
+            continue
+        definition = REFERENCE_DEFINITION.fullmatch(line)
+        row = MARKDOWN_ROW.match(line)
+        if not line.strip() or fence_match or definition or row or MARKDOWN_ITEM.match(line):
+            if paragraph:
+                blocks.append(" ".join(paragraph))
+                paragraph.clear()
+        if fence_match:
+            fence = fence_match[1]
+        elif definition:
+            references.setdefault(_reference_key(definition[1]), definition[2])
+        elif row:
+            blocks.append(line)
+        elif line.strip():
+            paragraph.append(line.strip())
+    return blocks, references
+
+
+def _artifact_link(document: str, destination: str) -> str | None:
+    """Resolve a local Markdown link relative to the document that uses it."""
+    try:
+        link = urlsplit(destination.strip("<>"))
+    except ValueError:
+        return None
+    if link.scheme or link.netloc or not link.path:
+        return None
+    path = unquote(link.path)
+    if "\\" in path or "\x00" in path:
+        return None
+    if path.startswith("/"):
+        path = path.lstrip("/")
+    else:
+        path = posixpath.join(posixpath.dirname(document), path)
+    path = posixpath.normpath(path)
+    return path if path.startswith("artifacts/") else None
+
+
+def _mark_citations(
+    block: str, document: str, references: dict[str, str]
+) -> tuple[str, list[str]]:
+    """Mask paths before matching prose, so a URL cannot contain a negator."""
+    paths: list[str] = []
+
+    def replace(token: re.Match[str]) -> str:
+        path = token["bare"]
+        punctuation = ""
+        if path is not None:
+            bare_path = path.rstrip(".")
+            punctuation = path[len(bare_path) :]
+            path = posixpath.normpath(bare_path)
+            if not path.startswith("artifacts/"):
+                return token[0]
+        else:
+            label = token["label"]
+            destination = token["destination"] or references.get(
+                _reference_key(token["reference"] or label)
+            )
+            path = _artifact_link(document, destination) if destination else None
+            if path is None:
+                return label
+        marker = f"\x00{len(paths)}\x00"
+        paths.append(path)
+        return marker + punctuation
+
+    return EMPHASIS.sub("", CITATION_TOKEN.sub(replace, block)), paths
+
+
+def _claim_markers(clause: str, claim: re.Match[str]) -> list[re.Match[str]]:
+    """Find the nearest subject, including directly coordinated citations."""
+    before = list(CITATION_MARKER.finditer(clause, 0, claim.start()))
+    after = list(CITATION_MARKER.finditer(clause, claim.end()))
+    if before and (not after or claim[0].lower() != "the result is"):
+        adjacent = before[::-1]
+    else:
+        adjacent = after
+    if not adjacent:
+        return []
+    selected = [adjacent[0]]
+    for marker in adjacent[1:]:
+        left, right = sorted((selected[-1], marker), key=lambda item: item.start())
+        if not re.fullmatch(
+            r"\s*(?:,\s*(?:and|or)?|and|or)\s*", clause[left.end() : right.start()]
+        ):
+            break
+        selected.append(marker)
+    return selected
+
+
+def _citations(
+    blocks: list[str], document: str, references: dict[str, str], patterns: tuple[str, ...]
+) -> Iterator[tuple[str, str]]:
+    """Find explicit claims using the front-door documents' ordinary Markdown."""
     claim_pattern = re.compile("|".join(patterns), re.IGNORECASE)
-    found: list[tuple[str, str]] = []
-    for line in text.splitlines():
-        for clause in re.split(r"(?<=[.!?;])\s+", line):
+    for block in blocks:
+        prose, paths = _mark_citations(block, document, references)
+        if not paths:
+            continue
+        for clause in re.split(r"(?<=[.!?;])\s+", prose):
             for claim in claim_pattern.finditer(clause):
                 if _negated(clause[: claim.start()]) or re.match(
                     r"\s*[:=]\s*(?:no|none)\b", clause[claim.end() :], re.IGNORECASE
                 ):
                     continue
-                for path in re.findall(ARTIFACT_PATH, clause):
-                    found.append((path, " ".join(clause.split())))
-                break
-    return found
+                for marker in _claim_markers(clause, claim):
+                    yield paths[int(marker[1])], block
 
 
 def declared_block_status(directory: Path) -> str | None:
@@ -305,9 +429,10 @@ def citation_problems(root: Path, documents: tuple[str, ...]) -> list[str]:
     evidence, nor one that is not CONFIRMATORY as confirmatory evidence, nor a
     block the verifier marked INVALID as a result.
 
-    The class comes from the cited directory itself, never from the citing
-    sentence: a document asserting a class is exactly the thing being checked,
-    so trusting it would make the check agree with whatever it was told.
+    The class comes from the nearest manifest governing the cited path.
+    A block verdict also governs files below the block's directory.
+    Explicit claims use the phrase lists above, with links resolved against
+    the document and wrapped prose checked within its Markdown block.
     """
     root = Path(root)
     problems: list[str] = []
@@ -315,14 +440,15 @@ def citation_problems(root: Path, documents: tuple[str, ...]) -> list[str]:
         path = root / name
         if not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
+        blocks, references = _markdown_blocks(path.read_text(encoding="utf-8"))
 
         for wanted, patterns in (
             (PROSPECTIVE, PROSPECTIVE_CITATION_PATTERNS),
             (CONFIRMATORY, CONFIRMATORY_CITATION_PATTERNS),
         ):
-            for cited, line in _citations(text, patterns):
-                actual = declared_class(_directory_of(root, cited))
+            for cited, line in _citations(blocks, name, references, patterns):
+                directory = next(_manifest_directories(root, cited), None)
+                actual = declared_class(directory) if directory is not None else None
                 if actual == wanted:
                     continue
                 problems.append(
@@ -332,8 +458,9 @@ def citation_problems(root: Path, documents: tuple[str, ...]) -> list[str]:
                     f"({EVIDENCE_CLASS_KEY} in its manifest). The line reads: {line!r}"
                 )
 
-        for cited, line in _citations(text, RESULT_CITATION_PATTERNS):
-            if declared_block_status(_directory_of(root, cited)) != INVALID:
+        for cited, line in _citations(blocks, name, references, RESULT_CITATION_PATTERNS):
+            statuses = (declared_block_status(d) for d in _manifest_directories(root, cited))
+            if next((status for status in statuses if status is not None), None) != INVALID:
                 continue
             problems.append(
                 f"{name}: cites {cited} as a result, but the verifier marked that "
@@ -344,10 +471,17 @@ def citation_problems(root: Path, documents: tuple[str, ...]) -> list[str]:
     return problems
 
 
-def _directory_of(root: Path, cited: str) -> Path:
-    """The directory a cited path names: itself, or the file's parent."""
-    target = root / cited
-    return target if target.is_dir() else target.parent
+def _manifest_directories(root: Path, cited: str) -> Iterator[Path]:
+    """Manifest owners from the citation up to the artifacts directory."""
+    artifacts = (root / "artifacts").resolve()
+    target = (root / cited).resolve()
+    if target == artifacts or not target.is_relative_to(artifacts):
+        return
+    directory = target if target.is_dir() else target.parent
+    while directory != artifacts:
+        if (directory / MANIFEST_NAME).is_file():
+            yield directory
+        directory = directory.parent
 
 
 def undeclared_artifacts(root: Path, grandfathered: frozenset[str]) -> list[str]:

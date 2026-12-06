@@ -506,6 +506,85 @@ def test_a_line_with_a_claim_but_no_artifact_path_is_not_a_citation(tmp_path: Pa
     assert citation_problems(tmp_path, DOCS) == []
 
 
+@pytest.mark.parametrize(
+    ("body", "claim"),
+    [
+        ("[Engineering](benchmark/eng/) is prospective evidence.", "prospective evidence"),
+        ("[Engineering](benchmark/eng/)\nis confirmatory evidence.", "confirmatory evidence"),
+        ("[Engineering](benchmark/eng/) is **prospective evidence**.", "prospective evidence"),
+        (
+            "[Engineering][eng] is the result.\n\n[eng]: benchmark/eng/",
+            "a result",
+        ),
+    ],
+)
+def test_front_door_markdown_resolves_relative_evidence_links(
+    tmp_path: Path, body: str, claim: str
+) -> None:
+    directory = "artifacts/benchmark/eng"
+    write_artifact(
+        tmp_path, directory, {EVIDENCE_CLASS_KEY: ENGINEERING, BLOCK_STATUS_KEY: INVALID}
+    )
+    document = "artifacts/README.md"
+    (tmp_path / document).write_text(body, encoding="utf-8")
+
+    problems = citation_problems(tmp_path, (document,))
+    assert len(problems) == 1
+    assert f"cites {directory} as {claim}" in problems[0]
+
+
+def test_link_destination_owns_the_citation_even_with_a_path_as_its_label(
+    tmp_path: Path,
+) -> None:
+    write_artifact(tmp_path, "artifacts/benchmark/eng", {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_artifact(tmp_path, "artifacts/benchmark/pro", {EVIDENCE_CLASS_KEY: PROSPECTIVE})
+    document = "artifacts/README.md"
+    (tmp_path / document).write_text(
+        "[`artifacts/benchmark/eng`](benchmark/pro/) is prospective evidence.",
+        encoding="utf-8",
+    )
+
+    assert citation_problems(tmp_path, (document,)) == []
+
+
+def test_a_context_link_does_not_inherit_the_evidence_claim(tmp_path: Path) -> None:
+    write_artifact(tmp_path, "artifacts/benchmark/pro", {EVIDENCE_CLASS_KEY: PROSPECTIVE})
+    write_artifact(tmp_path, "artifacts/benchmark/eng", {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_doc(
+        tmp_path,
+        "[Scored block](artifacts/benchmark/pro/) is prospective evidence "
+        "with context from [an engineering log](artifacts/benchmark/eng/).",
+    )
+
+    assert citation_problems(tmp_path, DOCS) == []
+
+
+def test_a_link_path_cannot_negate_the_evidence_claim(tmp_path: Path) -> None:
+    directory = "artifacts/benchmark/non-prospective"
+    write_artifact(tmp_path, directory, {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_doc(tmp_path, f"[Engineering]({directory}/) is prospective evidence.")
+
+    problems = citation_problems(tmp_path, DOCS)
+    assert len(problems) == 1
+    assert f"cites {directory} as prospective evidence" in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("body", "count"),
+    [
+        ("We consulted artifacts/campaign/block_03. The result is clear.", 0),
+        ("The result is artifacts/campaign/block_03. See the chronology for context.", 1),
+    ],
+)
+def test_a_bare_citation_keeps_the_sentence_boundary(
+    tmp_path: Path, body: str, count: int
+) -> None:
+    write_artifact(tmp_path, "artifacts/campaign/block_03", {BLOCK_STATUS_KEY: INVALID})
+    write_doc(tmp_path, body)
+
+    assert len(citation_problems(tmp_path, DOCS)) == count
+
+
 # --------------------------------------------------------------------------- #
 # refusal 3: an INVALID block cited as a result
 # --------------------------------------------------------------------------- #
@@ -518,6 +597,19 @@ def test_an_invalid_block_cited_as_a_result_is_refused(tmp_path: Path) -> None:
     assert len(problems) == 1, problems
     assert "marked that block INVALID" in problems[0]
     assert "never a result" in problems[0]
+
+
+def test_a_nested_file_citation_uses_its_block_verdict(tmp_path: Path) -> None:
+    directory = "artifacts/campaign/block_03"
+    block = write_artifact(tmp_path, directory, {BLOCK_STATUS_KEY: INVALID})
+    outputs = block / "outputs"
+    outputs.mkdir()
+    (outputs / "summary.json").write_text("{}", encoding="utf-8")
+    write_doc(tmp_path, f"[Block summary]({directory}/outputs/summary.json) is the result.")
+
+    problems = citation_problems(tmp_path, DOCS)
+    assert len(problems) == 1
+    assert "marked that block INVALID" in problems[0]
 
 
 @pytest.mark.parametrize(
