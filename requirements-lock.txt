@@ -6,8 +6,10 @@
 # The Linux CI jobs install with `--require-hashes` to verify these archives.
 # The Windows CI job resolves from `pyproject.toml` under its declared bounds.
 #
-# Install the locked dependencies, then install the project from the checkout:
+# Upgrade the installer and build tools as in CI, then install the hashed
+# dependencies and the checkout. The CPU torch wheel uses setuptools at runtime.
 #
+#     python -m pip install --upgrade pip setuptools wheel
 #     pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu \
 #         -r requirements-lock.txt
 #     pip install -e . --no-deps
