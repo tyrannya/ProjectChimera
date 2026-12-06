@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ from chimera.demo.risk_continuity import (
     risk_state_hash,
 )
 from chimera.demo.rules_carry import CarryRule
-from chimera.demo.runner import RecoveryCause, RunnerState
+from chimera.demo.runner import RecordKind, RecoveryCause, RunnerState
 from chimera.risk import RiskState, RiskStateLoad
 from tests.demo_harness import build, campaign_config
 from tools.replay_parity import (
@@ -134,6 +135,57 @@ def _record(minute: str, kind: str, seq: int, **extra: Any) -> dict[str, Any]:
 M0 = "2026-09-19T00:00:00+00:00"
 M1 = "2026-09-19T00:01:00+00:00"
 M2 = "2026-09-19T00:02:00+00:00"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_periodic_reconciliation_cadence_survives_an_append_boundary(
+    tmp_path, monkeypatch, committed
+):
+    class ProcessStopped(BaseException):
+        pass
+
+    reference = build(tmp_path / "replay")
+    first = reference.first_minute_ms()
+    count = 124
+    replay_with_actions(reference.runner, first, first + (count - 1) * 60_000)
+    expected = reference.records()
+    periodic = [
+        row["minute"]
+        for row in expected
+        if row["kind"] == "RECONCILIATION" and row["reconciliation"]["trigger"] == "periodic"
+    ]
+    assert len(periodic) >= 2
+    affected = int(datetime.fromisoformat(periodic[0]).timestamp() * 1000)
+
+    live = build(tmp_path / "live")
+    live.run((affected - first) // 60_000)
+    append = live.runner._append
+
+    def stop_at_reconciliation(kind, minute_ns, payload):
+        if kind is RecordKind.RECONCILIATION and minute_ns == affected * 1_000_000:
+            if committed:
+                append(kind, minute_ns, payload)
+            raise ProcessStopped
+        return append(kind, minute_ns, payload)
+
+    monkeypatch.setattr(live.runner, "_append", stop_at_reconciliation)
+    with pytest.raises(ProcessStopped):
+        live.tick(affected)
+    live.runner.log.close()
+
+    restarted = build(tmp_path / "live")
+    restarted.run(count - (restarted.first_minute_ms() - first) // 60_000)
+    actual = restarted.records()
+    assert [
+        row["minute"]
+        for row in actual
+        if row["kind"] == "RECONCILIATION" and row["reconciliation"]["trigger"] == "periodic"
+    ] == periodic
+    report = compare_logs(actual, expected)
+    assert report.ok, report.to_dict()
+    assert len(report.explained_exclusions) == int(committed)
+    if committed:
+        assert report.explained_exclusions[0].startswith(f"{periodic[0]}: ")
 
 
 # --------------------------------------------------------------------------- #

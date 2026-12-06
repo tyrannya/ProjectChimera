@@ -1415,6 +1415,13 @@ class DemoRunner:
             and affected is not None
             and minute_record
         ):
+            # A committed reconciliation is also the cadence anchor. Its
+            # state save can lag the log just as the decision cursor can.
+            if triage.committed_minute_kind == RecordKind.RECONCILIATION.value and (
+                self.last_reconcile_minute_ms is None
+                or affected > self.last_reconcile_minute_ms
+            ):
+                self.last_reconcile_minute_ms = affected
             # The record for this minute is committed and complete; only the
             # state file naming it was lost. Leaving the cursor behind it made
             # `catch_up` decide the minute a second time, so the log ended up
