@@ -2205,7 +2205,7 @@ def test_b4_repeated_restarts_find_the_same_file_and_record_it_once(tmp_path):
     assert startup_flags(state_dir) == [False, True, True, True]
 
 
-def crash_before_a_paid_settlement_is_recorded(tmp_path: Path):
+def crash_before_a_paid_settlement_is_recorded(tmp_path: Path, *, with_mark_proof=True):
     """A real kill between a PAID funding settlement's writes and its ``FUNDING``
     record. Nothing is hand-edited.
 
@@ -2227,19 +2227,22 @@ def crash_before_a_paid_settlement_is_recorded(tmp_path: Path):
     after = json.loads(risk_json(harness.state_dir).read_text(encoding="utf-8"))
     moved = {k for k in after if k != "updated_at" and after[k] != before[k]}
     assert moved == {"funding_adverse_streak"}, "the real window's shape"
+    if not with_mark_proof:
+        path = harness.state_dir / "carry_ledger.json"
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        ledger["funding_evidence"].pop("risk_mark")
+        path.write_text(json.dumps(ledger), encoding="utf-8")
     return harness
 
 
-def test_b4_a_real_crash_mismatch_is_reconciled_after_the_verdict(tmp_path, monkeypatch):
-    """B4-3. The crash explains the mismatch, so the file is released -- and R1-b
-    runs THEN, exactly once, on the released engine, and still disputes the
-    equity the crash left behind. The operator's clearing path works and the
-    campaign runs again.
-
-    R1-i: the funding-streak window is now PROVED as well, so the finding is
-    named ``funding`` and gets its own (deferring, not sealing) ``RECOVERY``
-    beside the triage's -- the same as every other proved window."""
-    harness = crash_before_a_paid_settlement_is_recorded(tmp_path)
+@pytest.mark.parametrize("with_mark_proof", [True, False])
+def test_b4_a_real_crash_mismatch_is_reconciled_after_the_verdict(
+    tmp_path, monkeypatch, with_mark_proof
+):
+    """R1-c releases the crash. Only a proved funding mark bypasses the R1-b dispute."""
+    harness = crash_before_a_paid_settlement_is_recorded(
+        tmp_path, with_mark_proof=with_mark_proof
+    )
     config = harness.runner.config
     state_dir = harness.state_dir
     found = json.loads(risk_json(state_dir).read_text(encoding="utf-8"))
@@ -2256,6 +2259,14 @@ def test_b4_a_real_crash_mismatch_is_reconciled_after_the_verdict(tmp_path, monk
     ], "section 9.3's triage explains it too"
     assert not resumed.runner.risk.continuity_disputed
     assert len(continuity_recoveries(state_dir)) == 1, "recorded, and deferred"
+    if with_mark_proof:
+        assert calls == []
+        assert resumed.runner.state is RunnerState.READY, resumed.runner.halt_reason
+        assert resumed.runner.risk.state.equity == float(accounted)
+        again = restart(tmp_path, config, settlements=((1,), "-0.0001"))
+        assert again.runner.state is RunnerState.READY, again.runner.halt_reason
+        assert not again.runner.risk_continuity.disputed
+        return
     assert calls == [("DemoRunner.start", False)], "R1-b ran once, after the release"
     assert resumed.runner.state is RunnerState.HALT
     assert resumed.runner.halt_reason.startswith(risk_wiring.EQUITY_DISPUTE_PREFIX)
@@ -2263,12 +2274,12 @@ def test_b4_a_real_crash_mismatch_is_reconciled_after_the_verdict(tmp_path, monk
         resumed.runner.halt_reason
     ), "and, the verdict being in, it may persist its halt"
 
-    settling = restart(tmp_path, config)
+    settling = restart(tmp_path, config, settlements=((1,), "-0.0001"))
     settling.runner.resolve_equity("operator: crash at the settlement; the ledger is right")
     assert settling.runner.state is RunnerState.READY
     assert settling.runner.risk.state.equity == float(accounted)
 
-    again = restart(tmp_path, config)
+    again = restart(tmp_path, config, settlements=((1,), "-0.0001"))
     assert again.runner.state is RunnerState.READY, again.runner.halt_reason
     assert not again.runner.risk_continuity.disputed
 
@@ -2277,12 +2288,15 @@ def test_b4_skipping_the_post_verdict_reconciliation_would_be_caught(tmp_path, m
     """Mutation witness for B4-3: a runner that released the hold and did NOT
     run R1-b would start this campaign READY on an equity its ledger does not
     hold. The test above fails against it."""
-    harness = crash_before_a_paid_settlement_is_recorded(tmp_path)
+    harness = crash_before_a_paid_settlement_is_recorded(tmp_path, with_mark_proof=False)
     monkeypatch.setattr(runner_module, "seed_or_reconcile_equity", lambda *a, **k: None)
 
     resumed = restart(tmp_path, harness.runner.config, settlements=((1,), "-0.0001"))
 
-    assert resumed.runner.state is RunnerState.READY, "the dispute went unnoticed"
+    assert not resumed.runner.risk.state.halt_reason.startswith(
+        risk_wiring.EQUITY_DISPUTE_PREFIX
+    )
+    assert resumed.runner.halt_reason.startswith("funding_evidence_unverifiable")
 
 
 def test_b4_an_ordinary_restart_still_gets_r1bs_equity_dispute(tmp_path, monkeypatch):

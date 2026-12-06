@@ -1226,6 +1226,8 @@ class DemoRunner:
             )
         if float(equity) != self.risk.state.equity:
             if not pending_funding_equity_mark(self.risk, ledger):
+                if is_equity_reconciliation_halt(self.risk.state.halt_reason):
+                    return self.risk.state.halt_reason
                 return (
                     "funding_evidence_unverifiable: the carry ledger's equity differs from "
                     "Aegis and the evidence slot does not prove an interrupted equity mark"
