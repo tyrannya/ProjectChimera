@@ -460,6 +460,9 @@ def test_citing_an_artifact_as_the_WRONG_deciding_class_is_refused(tmp_path: Pat
         "The verifier refuses artifacts/x as prospective evidence.",
         "[No part of the block](artifacts/x/a.json) is prospective evidence.",
         "We found no omissions, and no part of [the block](artifacts/x/) is prospective evidence.",
+        "We made the decision without treating [Engineering](artifacts/x/a.json) as prospective evidence.",
+        "No part of either run, including [Engineering](artifacts/x/a.json), is prospective evidence.",
+        "The report does not cite the log and [Engineering](artifacts/x/) as prospective evidence.",
     ],
 )
 def test_a_denial_is_not_a_claim(tmp_path: Path, line: str) -> None:
@@ -478,6 +481,8 @@ def test_a_denial_is_not_a_claim(tmp_path: Path, line: str) -> None:
         "We found no fee omissions. artifacts/x is prospective evidence.",
         "We found no omissions, and [Engineering](artifacts/x/a.json) is prospective evidence.",
         "Without question, [Engineering](artifacts/x/a.json) is prospective evidence.",
+        "We did not change the fees and [Engineering](artifacts/x/a.json) is prospective evidence.",
+        "Both runs, including [Engineering](artifacts/x/a.json), are prospective evidence.",
     ],
 )
 def test_an_unrelated_negation_does_not_hide_an_affirmative_citation(
@@ -486,6 +491,20 @@ def test_an_unrelated_negation_does_not_hide_an_affirmative_citation(
     write_artifact(tmp_path, "artifacts/x", {EVIDENCE_CLASS_KEY: ENGINEERING})
     write_doc(tmp_path, line)
     assert len(citation_problems(tmp_path, DOCS)) == 1
+
+
+def test_a_joined_affirmative_claim_owns_its_citation(tmp_path: Path) -> None:
+    write_artifact(tmp_path, "artifacts/earlier", {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_artifact(tmp_path, "artifacts/current", {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_doc(
+        tmp_path,
+        "[An earlier log](artifacts/earlier/) is not confirmatory evidence but "
+        "[Engineering](artifacts/current/data.json) is prospective evidence.",
+    )
+
+    problems = citation_problems(tmp_path, DOCS)
+    assert len(problems) == 1, problems
+    assert "cites artifacts/current/data.json as prospective evidence" in problems[0]
 
 
 def test_the_sentences_the_real_documents_actually_contain_still_pass() -> None:
@@ -584,6 +603,30 @@ def test_link_destination_owns_the_citation_even_with_a_path_as_its_label(
     )
 
     assert citation_problems(tmp_path, (document,)) == []
+
+
+@pytest.mark.parametrize("child_class", [ENGINEERING, CONFIRMATORY])
+def test_parentheses_in_the_destination_preserve_the_child_manifest(
+    tmp_path: Path, child_class: str
+) -> None:
+    parent = "artifacts/conf"
+    child = f"{parent}/run(1)"
+    parent_class = CONFIRMATORY if child_class == ENGINEERING else ENGINEERING
+    write_artifact(tmp_path, parent, {EVIDENCE_CLASS_KEY: parent_class})
+    directory = write_artifact(tmp_path, child, {EVIDENCE_CLASS_KEY: child_class})
+    (directory / "data.json").write_text("{}", encoding="utf-8")
+    document = "artifacts/README.md"
+    (tmp_path / document).write_text(
+        "[Engineering](conf/run(1)/data.json) is confirmatory evidence.", encoding="utf-8"
+    )
+
+    problems = citation_problems(tmp_path, (document,))
+    if child_class == ENGINEERING:
+        assert len(problems) == 1, problems
+        assert f"cites {child}/data.json as confirmatory evidence" in problems[0]
+        assert "declares ENGINEERING" in problems[0]
+    else:
+        assert problems == []
 
 
 def test_a_context_link_does_not_inherit_the_evidence_claim(tmp_path: Path) -> None:

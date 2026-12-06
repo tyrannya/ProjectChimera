@@ -212,15 +212,16 @@ BLOCK_STATUS_KEY = "block_status"
 
 #: Front-door documents use both Markdown links and bare repository paths.
 ARTIFACT_PATH = r"(?<![\w/])artifacts/[A-Za-z0-9_./-]+"
-MARKDOWN_DESTINATION = r"<[^>\n]+>|[^\s)]+"
+# Bare destinations may contain balanced, unnested parentheses.
+MARKDOWN_DESTINATION = r"<[^>\n]+>|(?:[^\s()]|\([^\s()]*\))+"
 REFERENCE_START = re.compile(r" {0,3}\[([^\]]+)\]:\s*")
-MARKDOWN_TITLE = r""""[^"]*"|'[^']*'|\([^)]*\)"""
+OPTIONAL_TITLE = r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*"""
 REFERENCE_DEFINITION = re.compile(
-    rf"{REFERENCE_START.pattern}({MARKDOWN_DESTINATION})(?:\s+(?:{MARKDOWN_TITLE}))?\s*"
+    rf"{REFERENCE_START.pattern}({MARKDOWN_DESTINATION}){OPTIONAL_TITLE}"
 )
 CITATION_TOKEN = re.compile(
     rf"\[(?P<label>[^\[\]\n]+)\]"
-    rf"(?:\(\s*(?P<destination>{MARKDOWN_DESTINATION})(?:\s+[^)]+)?\s*\)"
+    rf"(?:\(\s*(?P<destination>{MARKDOWN_DESTINATION}){OPTIONAL_TITLE}\)"
     rf"|\[(?P<reference>[^\]\n]*)\])?"
     rf"|(?P<bare>{ARTIFACT_PATH})"
 )
@@ -276,6 +277,11 @@ RESULT_CITATION_PATTERNS: tuple[str, ...] = (
 NEGATIVE_SUBJECT = re.compile(r"\s*(?:(?:and|but|or|so|yet)\s+)?(?:no|none|neither)\b", re.I)
 NEGATIVE_VERB = re.compile(
     r"\b(?:not(?!\s+only\b)|never|cannot|forbids?|refuses?)\b", re.IGNORECASE
+)
+NEGATIVE_USE = re.compile(r"\bwithout\s+(?:treating|citing|using)\s*$", re.IGNORECASE)
+CLAUSE_JOIN = re.compile(r"\b(?:and|but|yet|so)\s*$", re.IGNORECASE)
+DIRECT_PREDICATE = re.compile(
+    r"(?:is|are|counts|provides|shows|demonstrates)\b", re.IGNORECASE
 )
 
 
@@ -453,6 +459,33 @@ def _claim_citations(
     return selected
 
 
+def _denies_claim(before_subject: str, subject: str, claim: str, after_claim: str) -> bool:
+    # A negative subject can include a citation inside a paired comma aside.
+    earlier, _, prefix = before_subject.rpartition(",")
+    if (
+        NEGATIVE_SUBJECT.match(earlier)
+        and prefix.strip().casefold() == "including"
+        and subject.rstrip().endswith(",")
+    ):
+        return True
+
+    # A join directly before a citation and its own predicate starts a new clause.
+    # With an "as evidence" phrase, it can instead join objects of the same verb.
+    if (
+        DIRECT_PREDICATE.match(claim)
+        and CLAUSE_JOIN.search(prefix)
+        and not NEGATIVE_SUBJECT.match(prefix)
+    ):
+        prefix = ""
+    denial = prefix + subject
+    return bool(
+        NEGATIVE_SUBJECT.match(denial)
+        or NEGATIVE_VERB.search(denial)
+        or (claim.casefold().startswith("as ") and NEGATIVE_USE.search(prefix))
+        or re.match(r"\s*[:=]\s*(?:no|none)\b", after_claim, re.IGNORECASE)
+    )
+
+
 def _citations(
     blocks: list[str], document: str, references: dict[str, str], patterns: tuple[str, ...]
 ) -> Iterator[tuple[str, str]]:
@@ -472,15 +505,11 @@ def _citations(
                 if not subjects:
                     continue
                 subject_start = min(claim.start(), min(c.start for c in subjects))
-                # Commas before the subject can end an unrelated introduction.
-                prefix = prose[sentence.start() : subject_start].rsplit(",", 1)[-1]
-                denial = prefix + prose[subject_start:predicate]
-                if (
-                    NEGATIVE_SUBJECT.match(denial)
-                    or NEGATIVE_VERB.search(denial)
-                    or re.match(
-                        r"\s*[:=]\s*(?:no|none)\b", prose[claim.end() : sentence.end()], re.I
-                    )
+                if _denies_claim(
+                    prose[sentence.start() : subject_start],
+                    prose[subject_start:predicate],
+                    claim[0],
+                    prose[claim.end() : sentence.end()],
                 ):
                     continue
                 for subject in subjects:
@@ -504,9 +533,9 @@ def citation_problems(root: Path, documents: tuple[str, ...]) -> list[str]:
 
     The class comes from the nearest manifest governing the cited path.
     An INVALID block verdict governs every file below the block's directory.
-    The check recognizes the listed phrases, directly coordinated subjects and
-    simple comma-delimited asides. Links are resolved against the document,
-    and wrapped prose is checked within its Markdown block.
+    The check recognizes the listed phrases, direct coordination, explicit
+    denials and simple comma-delimited asides. Links are resolved against the
+    document, and wrapped prose is checked within its Markdown block.
     """
     root = Path(root)
     problems: list[str] = []
