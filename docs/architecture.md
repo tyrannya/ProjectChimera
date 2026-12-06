@@ -1,17 +1,12 @@
 # Architecture
 
-This describes the code as it is, not as it is intended to become. Two paths
-are described below and they are not equals: the **demo path** is the runtime,
-and the Freqtrade path is retired and disconnected. Where a section covers the
-retired path it says so in its heading, and it is written in the past tense on
-purpose.
+The **demo path** is the runtime. The offline research pipeline produces model
+artifacts, and the historical HTTP service can serve a promoted artifact.
+R1-m removed the former Freqtrade execution path.
 
 ## Boundaries
 
-The runtime has no exchange-facing execution engine at all: it reads market data
-a recorder captured and simulates fills. One retired Freqtrade path remains in
-the tree, disconnected — see [Historical, disconnected](#historical-disconnected).
-Within the runtime, a strict rule about who may do what:
+The runtime reads market data captured by the recorder and simulates fills.
 
 - **ML code never places orders.** Nothing under `nn/` imports an exchange
   client for trading, opens a position, or manages one. The inference service's
@@ -79,9 +74,6 @@ flowchart TD
     subgraph Historical["Historical, disconnected (dotted edges)"]
         SVC["nn/infer_service.py<br/>FastAPI"]
         CLIENT["chimera/inference_client.py"]
-        STRAT["strategies/nn_predictor_strategy.py"]
-        FT["Freqtrade<br/>dry-run execution"]
-        MODES["chimera/modes.py<br/>chimera/consensus.py"]
     end
 
     subgraph FuturesDryRun["Futures replay harness (frozen protocol)"]
@@ -116,12 +108,6 @@ flowchart TD
     CUR -.-> SVC
     ART -.-> SVC
     SVC <-.-> CLIENT
-    CLIENT -.-> STRAT
-    FEAT -.-> STRAT
-    ART -.->|backtest only, in-process| STRAT
-    STRAT -.->|entry signal| FT
-    FT -.->|confirm_trade_entry| RISK
-    MODES -.-> FT
     REC --> MET
     RUN --> MET
     RISK --> MET
@@ -155,9 +141,9 @@ dependencies on purpose.
 | `carry/` | The two-leg carry position: the ported accounting, the ledger, the hedged position, and the one factory permitted to construct a venue. |
 | `futures/` | Dry-run USD-M perpetual execution: positions, order state machine, venue constraints, fees and funding. |
 
-`features.py` being shared is the load-bearing decision: the training pipeline
-and the live strategy call the *same function*, so a model cannot be served
-inputs computed differently than the ones it learned from.
+The training pipeline and the offline smoke use the same feature function.
+The smoke reconstructs the preprocessing from the reloaded artifact's feature
+specification, column order, sequence length and fitted scaler.
 
 `futures/` is dry-run only. There is no live-order path:
 `FuturesExecutionConfig(dry_run=False)` raises, and the only venue class in the
@@ -165,8 +151,7 @@ package simulates fills in this process. Every order it plans that increases
 exposure passes `RiskEngine.evaluate_entry` first, so the boundary above holds
 for it unchanged. `chimera/carry/hedge.py` drives it on the runtime path, and
 `tools/futures_dry_run.py` exercises the frozen validation protocol against it.
-Nothing in `strategies/` is wired to it, and `strategies/` is itself
-disconnected. The design, and the reasons for it, are in
+The design is in
 [`futures_execution_v1.md`](futures_execution_v1.md).
 
 ### `nn/` — data, model, training, serving
@@ -188,42 +173,16 @@ disconnected. The design, and the reasons for it, are in
 
 ## Historical, disconnected
 
-This was the trading path, and it is not any longer. Disconnected at stage S3:
-`strategies/`, `tools/run_bot.py`, `nn/infer_service.py`, `nn/registry.py`'s
-serving side, `chimera/inference_client.py`, `chimera/modes.py`,
-`chimera/consensus.py`, the two Dockerfiles, the six `conf/<exchange>.<mode>.json`
-profiles, and Freqtrade itself.
+Stage S3 disconnected the legacy components from the demo. R1-m removed the
+Freqtrade engine, strategy files, launcher, exchange profiles and Dockerfile.
+The remaining `nn_infer` service uses the `legacy` Compose profile and has a
+manual image build job. Its Prometheus scrape job and the historical
+`conf/alerts.yml` rule set are inactive. Dedicated tests cover the HTTP service
+and client, and the demo's import-closure tests check their disconnection.
 
-What disconnection means here is exact, and it is smaller than deletion. Every
-one of those files is still in the tree, still has its tests, and still passes
-them. What changed is reachability: their module docstrings say `HISTORICAL`,
-the `freqtrade` and `nn_infer` compose services carry `profiles: ["legacy"]` so
-`docker compose up` does not start them, their Prometheus scrape jobs and rule
-file are unloaded (`conf/alerts.yml` stays on disk and stays tested), the
-Freqtrade schema job and the image build job run only when someone asks for
-them, and the import closure of the runtime contains none of them.
-
-The one honest exception is `make smoke`, which still walks the research
-pipeline through `nn.registry` and `nn.infer_service` end to end on every push.
-That is deliberate: it is the coverage those two modules have, and taking it
-away would weaken the tree in exchange for a tidier claim. So "disconnected"
-means "not reachable from the runtime", and not "no longer executed anywhere".
-
-Deletion is a separate, later, reviewable change after the soak stage. Nothing
-here was deleted.
-
-### `strategies/` — Freqtrade (historical, disconnected)
-
-`RiskAwareStrategy` (in `strategies/common/risk_manager.py`) is the base class.
-It bound the risk engine to four Freqtrade callbacks, verified against the
-installed version:
-
-| Callback | What it does |
-| --- | --- |
-| `bot_loop_start` | Reads equity, updates drawdown and daily-loss state, publishes metrics. |
-| `custom_stake_amount` | Risk-based sizing from the stop distance. |
-| `confirm_trade_entry` | **The gate.** Returns False to block the order. |
-| `order_filled` | Tracks exposure, loss streaks and the order rate. |
+CI runs `make smoke`'s offline equivalent. It trains on synthetic data in
+validation-only mode, reloads through `nn.registry`, predicts through
+`nn.train.predict_proba`, and checks risk sizing and the kill switch.
 
 ## Design decisions and why
 
@@ -232,11 +191,8 @@ installed version:
 The previous service loaded its model at import time from the BentoML store, so
 the module could not be imported — or tested — without a populated store, and it
 introduced a third model-versioning system alongside MLflow and the on-disk
-artifacts. FastAPI and Pydantic are already in Freqtrade's dependency tree, give
-schema validation and correct status codes directly, and let the entire contract
-be exercised with `TestClient` against a tiny model. BentoML was not removed for
-being disliked; it was removed because it made the service untestable and added a
-redundant registry.
+artifacts. FastAPI and Pydantic provide schema validation and status codes, and
+`TestClient` exercises that HTTP contract against a tiny model.
 
 ### The artifact directory, not a tracking server
 
@@ -247,12 +203,9 @@ tracking, which is what it is good at.
 
 ### Predictions in backtest come from a local model, not HTTP
 
-Calling a service once per historical row is slow and dishonest — today's model
-answering for a 2023 candle. In backtest and hyperopt the strategy loads a frozen
-artifact and batches the dataframe through it in-process. Because features are
-causal, batching introduces no look-ahead. Without a configured artifact the
-strategy emits no signals and says so, instead of quietly backtesting something
-else.
+Offline research predicts in process with the model fitted for the relevant
+split. For example, walk-forward validation fits each fold before evaluating
+its outer slice.
 
 ### The kill switch is local state
 
@@ -264,8 +217,7 @@ whenever the network does.
 
 ## What is deliberately absent
 
-- No engine that places orders at all. `chimera/futures/` only simulates, and
-  the one engine that could place one is disconnected from the runtime.
+- `chimera/futures/` only simulates order execution.
 - No path from the runtime into the retired layers, asserted over the import
   closure rather than left to convention.
 - No order placement from `nn/`.

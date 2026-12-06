@@ -1,20 +1,17 @@
-"""End-to-end smoke test, no network and no money.
+"""Offline end-to-end smoke test with synthetic data.
 
     python -m tools.smoke
 
 Walks the whole chain in one process::
 
     synthetic candles -> validation -> features + labels -> tiny training
-    -> model artifact -> reload from disk -> inference service -> prediction
-    -> strategy interpretation -> risk decision
+    -> model artifact -> reload from disk -> local prediction -> risk decision
 
 Everything is written to a temporary directory and removed afterwards. It runs
 on CPU in well under a minute, which is what makes it usable both as a
 developer sanity check and as the CI substitute for real training.
 
-Exit code 0 means every stage produced the shape the next stage expects. It
-says nothing about whether the model is any good — with synthetic data it
-cannot.
+Exit code 0 means the engineering checks passed on synthetic inputs.
 """
 
 from __future__ import annotations
@@ -35,16 +32,19 @@ def _step(number: int, description: str) -> None:
 
 
 def run_smoke(workdir: Path, rows: int = 1200, epochs: int = 1, seq_len: int = 24) -> dict:
-    from fastapi.testclient import TestClient
+    import numpy as np
+    import torch
 
-    from chimera.contracts import Signal, TargetSpec, decide
+    from chimera.contracts import CLASS_ORDER, TargetSpec, decide
     from chimera.features import FeatureSpec, compute_features, feature_columns
     from chimera.risk import RiskEngine, RiskLimits
     from nn.data_pipeline import build_dataset, save_dataset, validate_ohlcv
+    from nn.dataset import StandardScaler
     from nn.registry import load_model
     from nn.research_contract import SYNTHETIC_CONTRACT_ID
     from nn.train import main as train_main
-    from tools.make_sample_data import generate_candles
+    from nn.train import predict_proba
+    from tools.make_sample_data import SEALED_TEST_START_UTC, generate_candles
 
     results: dict = {}
 
@@ -85,6 +85,7 @@ def run_smoke(workdir: Path, rows: int = 1200, epochs: int = 1, seq_len: int = 2
             # only meaningful for the market it was declared for.
             "--research-contract",
             SYNTHETIC_CONTRACT_ID,
+            "--validation-only",
             "--epochs",
             str(epochs),
             "--seq-len",
@@ -118,71 +119,66 @@ def run_smoke(workdir: Path, rows: int = 1200, epochs: int = 1, seq_len: int = 2
         "n_features": model_metadata.n_features,
         "threshold": model_metadata.decision_threshold,
     }
-    if model_metadata.feature_names != feature_columns():
+    class_names = [cls.value for cls in CLASS_ORDER]
+    if model_metadata.class_order != class_names:
+        raise RuntimeError("reloaded metadata disagrees with the class order")
+
+    _step(5, "compute and scale a feature window")
+    inference_candles = candles.loc[candles["date"] < SEALED_TEST_START_UTC]
+    features = compute_features(inference_candles, model_metadata.feature_spec)
+    if list(features.columns) != model_metadata.feature_names:
         raise RuntimeError("reloaded metadata disagrees with the feature contract")
 
-    _step(5, "serve it and check readiness")
-    # promote() is normally gated; the smoke path promotes directly because it
-    # is exercising plumbing, not judging a model.
-    from nn.registry import promote
+    mean = np.asarray(model_metadata.scaler_mean, dtype=np.float64)
+    std = np.asarray(model_metadata.scaler_std, dtype=np.float64)
+    expected_scaler_shape = (model_metadata.n_features,)
+    if mean.shape != expected_scaler_shape or std.shape != expected_scaler_shape:
+        raise RuntimeError("scaler parameters do not match the feature count")
+    if not (np.isfinite(mean).all() and np.isfinite(std).all() and (std > 0).all()):
+        raise RuntimeError("scaler parameters must be finite with positive deviations")
 
-    promote(models_dir, model_dir.name)
-
-    import os
-
-    os.environ["CHIMERA_MODELS_DIR"] = str(models_dir)
-    from nn.infer_service import app
-
-    with TestClient(app) as client:
-        assert client.get("/livez").status_code == 200, "livez failed"
-        ready = client.get("/readyz")
-        if ready.status_code != 200:
-            raise RuntimeError(f"readyz failed: {ready.text}")
-        info = ready.json()
-        results["readyz"] = info
-
-        _step(6, "predict from real computed features")
-        features = compute_features(candles, FeatureSpec()).dropna()
-        window = features.iloc[-info["sequence_length"] :]
-        response = client.post(
-            "/predict",
-            json={
-                "pair": "SYNTH/USDT",
-                "timeframe": "1h",
-                "timestamp": candles["date"].iloc[-1].isoformat(),
-                "features": window.to_numpy().tolist(),
-            },
-        )
-        if response.status_code != 200:
-            raise RuntimeError(f"predict failed: {response.status_code} {response.text}")
-        prediction = response.json()
-        results["prediction"] = prediction
-
-        _step(7, "confirm bad input is rejected, not answered")
-        bad = client.post(
-            "/predict",
-            json={
-                "pair": "SYNTH/USDT",
-                "timeframe": "1h",
-                "timestamp": candles["date"].iloc[-1].isoformat(),
-                "features": [[0.0] * info["n_features"]],
-            },
-        )
-        if bad.status_code != 400:
-            raise RuntimeError(f"expected 400 for a short window, got {bad.status_code}")
-        results["shape_rejection"] = bad.status_code
-
-    _step(8, "strategy interpretation and risk decision")
-    signal = decide(prediction["probabilities"], prediction["decision_threshold"])
-    if signal.value != prediction["signal"]:
+    window = features.iloc[-model_metadata.sequence_length :].to_numpy()
+    expected_window_shape = (model_metadata.sequence_length, model_metadata.n_features)
+    if window.shape != expected_window_shape or not np.isfinite(window).all():
         raise RuntimeError(
-            f"client-side decide() says {signal.value} but the service said "
-            f"{prediction['signal']}: the decision rule has diverged"
+            f"expected a finite feature window of shape {expected_window_shape}, "
+            f"got shape {window.shape}"
         )
+    scaled = StandardScaler(mean, std).transform(window)
 
+    _step(6, "predict locally from the reloaded artifact")
+    device = torch.device("cpu")
+    proba = predict_proba(model, scaled[None, ...], device)
+    if (
+        proba.shape != (1, len(class_names))
+        or not np.isfinite(proba).all()
+        or not ((0.0 <= proba) & (proba <= 1.0)).all()
+        or not np.isclose(proba.sum(), 1.0)
+    ):
+        raise RuntimeError(f"model returned invalid probabilities: {proba!r}")
+    probabilities = dict(zip(class_names, proba[0].tolist()))
+    threshold = model_metadata.decision_threshold
+    signal = decide(probabilities, threshold)
+    results["prediction"] = {
+        "model_version": model_metadata.model_version,
+        "probabilities": probabilities,
+        "confidence": max(probabilities.values()),
+        "decision_threshold": threshold,
+        "signal": signal.value,
+    }
+
+    _step(7, "confirm a short window is rejected")
+    try:
+        predict_proba(model, scaled[None, :-1], device)
+    except ValueError:
+        results["shape_rejection"] = True
+    else:
+        raise RuntimeError("model accepted a short feature window")
+
+    _step(8, "check sizing and the kill switch")
     engine = RiskEngine(RiskLimits(), state_path=workdir / "risk_state.json")
     engine.update_equity(10_000.0)
-    entry_price = float(candles["close"].iloc[-1])
+    entry_price = float(inference_candles["close"].iloc[-1])
     decision = engine.evaluate_entry(
         pair="SYNTH/USDT",
         equity=10_000.0,
@@ -198,12 +194,13 @@ def run_smoke(workdir: Path, rows: int = 1200, epochs: int = 1, seq_len: int = 2
         "stake": round(decision.stake, 2),
     }
 
-    # 1% of 10k risked over a 5% stop is a 2000 notional, capped at 25% of
-    # equity by max_position_pct. Assert the arithmetic, not just the plumbing.
-    if signal is not Signal.HOLD and decision.allowed:
-        expected = min(10_000.0 * 0.01 / 0.05, 10_000.0 * 0.25)
-        if abs(decision.stake - expected) > 1e-6:
-            raise RuntimeError(f"sizing wrong: expected {expected}, got {decision.stake}")
+    # 1% of 10k risked over a 5% stop is 2000 notional, within the 25% equity
+    # cap. The sizing check applies regardless of the model's signal.
+    if not decision.allowed:
+        raise RuntimeError(f"healthy risk engine refused an entry: {decision.reason}")
+    expected = min(10_000.0 * 0.01 / 0.05, 10_000.0 * 0.25)
+    if abs(decision.stake - expected) > 1e-6:
+        raise RuntimeError(f"sizing wrong: expected {expected}, got {decision.stake}")
 
     # A halted engine must refuse regardless of the signal.
     engine.halt("smoke test")
@@ -244,8 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(workdir, ignore_errors=True)
 
     print("\n" + json.dumps(results, indent=2, default=str))
-    print("\nSMOKE OK: every stage produced what the next stage expects.")
-    print("This proves the plumbing, not profitability.")
+    print("\nSMOKE OK: offline research and risk checks passed.")
     return 0
 
 
