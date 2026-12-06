@@ -2139,7 +2139,15 @@ class DemoRunner:
             and not str(self.position.ledger.disputed).startswith("asymmetric_close")
         )
         unfinished_reason: str | None = None
-        if perp_held and valuation_mark(state.mark) is None:
+        if state.spot_close is None or state.perp_close is None:
+            self._save_ledger()
+            self.telemetry.on_position(self.position)
+            if perp_held or spot_held:
+                unfinished_reason = (
+                    f"liquidation_unfinished: {outcome.detail}; the touched minute "
+                    "is missing a close and the ledger keeps its last valued equity"
+                )
+        elif perp_held and valuation_mark(state.mark) is None:
             # The touched minute does not value the still-held perpetual leg:
             # `last_equity` stays the last mark genuinely valued, Aegis is told
             # nothing newer here (its persisted equity already agrees with

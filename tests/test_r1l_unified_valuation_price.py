@@ -676,6 +676,44 @@ def test_an_operator_flatten_with_a_mark_values_what_it_left(tmp_path):
     assert restarted.runner._triage_log() is None
 
 
+@pytest.mark.parametrize("market, held, closed", [("spot", SPOT, PERP), ("um", PERP, SPOT)])
+def test_an_operator_flatten_can_close_the_leg_with_a_recorded_price(
+    tmp_path, market, held, closed
+):
+    shapes = {f"{market}:{DAY}": {6: MinuteShape(present=False)}}
+    harness = build(tmp_path, shapes=shapes)
+    harness.run(7, start=T0)
+    runner = harness.runner
+    carry = runner.position
+    assert carry.leg(held).quantity > 0 and carry.leg(closed).quantity > 0
+    original_quantity = carry.leg(held).quantity
+    before = _last_effect(harness)
+    state = runner.cursor.state_for(T0 + 6 * MINUTE_MS)
+    assert (state.spot_close if held == SPOT else state.perp_close) is None
+
+    assert (
+        runner.flatten("reduce on the leg with a recorded close").kind is RecordKind.OPERATOR
+    )
+
+    assert carry.leg(held).quantity == original_quantity
+    assert carry.leg(closed).quantity == 0
+    ledger = carry.ledger.state
+    effect = _completed_flatten(harness)["ledger_effect"]
+    assert effect["fees"] == str(ledger.fees)
+    assert effect["slippage"] == str(ledger.slippage)
+    assert effect["realised"] == str(ledger.realised)
+    assert D(effect["fees"]) > D(before["fees"])
+    assert effect["equity"] == before["equity"]
+    assert runner.risk.state.equity == float(D(before["equity"]))
+
+    runner.shutdown("restart after the partial close")
+    restarted = build(tmp_path, shapes=shapes, config=runner.config)
+    assert restarted.runner._triage_log() is None
+    assert restarted.runner.position.leg(held).quantity == original_quantity
+    assert restarted.runner.position.leg(closed).quantity == 0
+    assert restarted.runner.position.ledger.state.fees == ledger.fees
+
+
 def _last_effect(harness) -> dict[str, str]:
     return [r for r in harness.records() if "ledger_effect" in r][-1]["ledger_effect"]
 

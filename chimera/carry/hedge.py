@@ -88,10 +88,10 @@ class HedgeError(CarryError):
 
 
 class ValuationUnknown(HedgeError):
-    """A non-flat perpetual leg on a minute with no usable mark (R1-l).
+    """The recorded prices do not support the requested valuation.
 
-    Its unrealised term, and so the position's equity, cannot be stated. It is
-    raised before anything is marked, so a refusal leaves the ledger as it was.
+    Raised before a ledger mark, including for a non-flat perpetual with no
+    usable mark price (R1-l).
     """
 
 
@@ -889,6 +889,10 @@ class HedgedPosition:
         for name in (PERP, SPOT):
             executor, symbol = self._executor(name)
             reference = state.spot_close if name == SPOT else state.perp_close
+            if reference is None:
+                # This leg has no recorded execution reference. The other
+                # leg can still reduce and must have its costs reconciled.
+                continue
             closing = executor.emergency_flatten(symbol, cause, reference)
             exits[name] = self._frictions([closing] if closing else [], reference)
             self.ledger.note_leg_mark(name, state.minute_ns)
@@ -1215,6 +1219,8 @@ class HedgedPosition:
         The reported ``quantity`` stays the HEDGED one: that is what the basis
         and section 6.5's identity are defined on, and it is not an equity term.
         """
+        if state.spot_close is None or state.perp_close is None:
+            raise ValuationUnknown("the minute is missing a close required for the carry mark")
         spot_leg, perp_leg = self.leg(SPOT), self.leg(PERP)
         quantity = min(spot_leg.quantity, perp_leg.quantity)
         spot_pnl = (
