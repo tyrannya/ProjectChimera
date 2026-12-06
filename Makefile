@@ -68,7 +68,7 @@ help:  ## Show this help
 	@echo "                  EPOCHS=$(EPOCHS) SEQ_LEN=$(SEQ_LEN) MODE=$(MODE)"
 	@echo "                  CONTRACT=$(CONTRACT)"
 	@echo ""
-	@echo "LIVE TRADING IS OFF. See README 'Live trading protection'."
+	@echo "EXECUTION IS DRY-RUN ONLY. See README 'Live trading protection'."
 
 setup:  ## Install everything and the pre-commit hooks
 	$(PYTHON) -m pip install --upgrade pip setuptools wheel
@@ -84,7 +84,7 @@ format:  ## Auto-format with black
 test:  ## Run the test suite
 	$(PYTHON) -m pytest
 
-smoke:  ## End-to-end smoke: data -> features -> training -> service -> risk
+smoke:  ## Offline smoke: synthetic data -> training -> local prediction -> risk
 	$(PYTHON) -m tools.smoke
 
 check: ## Everything the Definition of Done requires
@@ -456,7 +456,7 @@ futures-dry-run-verify:  ## Recheck the committed futures dry-run report
 freeze-evidence:  ## Verify a frozen checksum manifest. Args: MANIFEST=artifacts/....txt
 	$(PYTHON) -m tools.freeze_evidence --verify $(MANIFEST)
 
-infer:  ## Serve the promoted model on port 3000
+infer:  ## Historical: serve the promoted model on port 3000
 	CHIMERA_MODELS_DIR=$(MODELS) uvicorn nn.infer_service:app --host 127.0.0.1 --port 3000
 
 docker-build:  ## Build all images

@@ -18,9 +18,7 @@
 # no `profiles:` key at all, so that it lands in the default stack; inheriting
 # `legacy` would silently remove the demo path from `docker compose up`.
 #
-# Live trading is NOT reachable from this file: tools/run_bot.py refuses to
-# start a live config unless ENABLE_LIVE_TRADING=I_UNDERSTAND_THE_RISK is in the
-# environment, and the default command below asks for the dry-run config.
+# The recorder connects to public market-data feeds. The demo simulates fills.
 
 name: chimera
 
@@ -78,9 +76,8 @@ services:
   # `legacy` profile either: the change that takes the retired runtime off the
   # default stack puts `legacy` on `nn_infer`, and a service
   # listing a profile starts only under it, so `legacy` here would remove the
-  # demo path from `docker compose up` altogether. Neither retired service is
-  # deleted by this change; after it, every scrape job in conf/prometheus.yml
-  # still names a service the default topology starts.
+  # demo path from `docker compose up` altogether. Every scrape job in
+  # conf/prometheus.yml names a target in the default deployment.
   recorder:
     build:
       context: .

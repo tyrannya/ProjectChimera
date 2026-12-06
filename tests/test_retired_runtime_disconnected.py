@@ -800,27 +800,8 @@ def test_the_prometheus_guard_catches_a_reinstated_legacy_scrape_job():
 # ---------------------------------------------------------------------------
 # (5) CI
 # ---------------------------------------------------------------------------
-def test_no_automatic_ci_job_has_a_freqtrade_specific_step_though_the_library_is_installed():
-    """Exactly what it says, and deliberately not more.
-
-    The claim is about STEPS: no job that runs on ``push`` or
-    ``pull_request`` names Freqtrade, the ``trade`` extra, the retired launcher
-    or a retired image. It is NOT the claim that no automatic job requires
-    Freqtrade. The library remains INSTALLED transitively on both legs of the
-    ``test`` job -- through ``requirements-lock.txt`` on Linux and ``.[all]``
-    on Windows -- because tests/test_strategies.py,
-    tests/test_config_and_cli.py and tests/test_risk_regressions.py import it
-    at module scope and PR-13's acceptance is that the existing tests keep
-    passing. Removing the library and those imports together is PR-16's work
-    after S4. Nothing here should be read as having achieved it.
-
-    Also narrower than it may look in the other direction: ``python -m
-    tools.smoke`` still runs in the ``test`` job and still exercises
-    ``nn.registry`` and ``nn.infer_service``. That is deliberate --
-    ``nn/registry.py`` is dual-role, ``nn/train.py`` writes through it, and
-    gating the smoke step would remove CI coverage of historical code the plan
-    requires to keep running.
-    """
+def test_no_automatic_ci_job_has_a_retired_runtime_step():
+    """Keep retired image builds manual and the offline smoke in the test job."""
     spec = workflow_spec()
     # The invariant is about the RETIRED jobs, not about the exact job list: the
     # comment ci.yml carries tells a later change to add an active-image job of
@@ -831,6 +812,10 @@ def test_no_automatic_ci_job_has_a_freqtrade_specific_step_though_the_library_is
     assert retired_ci_steps(spec) == [], (
         "the retired image build is manual "
         f"(if: {MANUAL_ONLY}); found {retired_ci_steps(spec)}"
+    )
+    assert any(
+        step.get("run") == "python -m tools.smoke" and "if" not in step
+        for step in spec["jobs"]["test"]["steps"]
     )
 
     # R1-m deleted the `config` job outright. Its subject was validating the

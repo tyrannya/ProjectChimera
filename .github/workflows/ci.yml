@@ -158,10 +158,9 @@ jobs:
         # this job's timeout.
         run: pytest -q --maxfail=1 -m "not replay_determinism"
 
-      - name: End-to-end smoke (synthetic data, CPU, no network)
-        # This is the substitute for training on every commit: it walks
-        # candles -> features -> tiny training -> artifact -> service ->
-        # strategy -> risk in about a minute.
+      - name: Offline end-to-end smoke (synthetic data, CPU)
+        # Candles -> features -> validation-only training -> artifact reload
+        # -> local prediction -> risk sizing and kill switch.
         run: python -m tools.smoke
 
   replay-determinism:
