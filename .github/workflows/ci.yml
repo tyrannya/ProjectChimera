@@ -106,16 +106,13 @@ jobs:
           cache: pip
 
       - name: Install the locked dependency set (Linux)
-        # requirements-lock.txt pins the exact resolution this suite is known to
-        # pass against, so a dependency release cannot silently change what CI
-        # ran. `-e . --no-deps` then adds the checkout itself without letting pip
-        # re-resolve anything the lock already decided. The CPU torch index keeps
-        # the runner from downloading ~2GB of CUDA wheels, and publishes the
-        # `+cpu` build the lock names.
+        # requirements-lock.txt pins versions and archive hashes. `-e . --no-deps`
+        # installs the checkout separately. The PyTorch index provides the
+        # exact `+cpu` build in the lock.
         if: runner.os == 'Linux'
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-lock.txt
+          pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-lock.txt
           pip install -e . --no-deps
 
       - name: Install the project and its real dependencies (Windows)
@@ -197,7 +194,7 @@ jobs:
       - name: Install the locked dependency set
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-lock.txt
+          pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-lock.txt
           pip install -e . --no-deps
 
       - name: Run the canonical 48 h synthetic parity fixture
@@ -250,7 +247,7 @@ jobs:
       - name: Install the locked dependency set
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-lock.txt
+          pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-lock.txt
           pip install -e . --no-deps
 
       - name: Run the detector and the reachability inventory

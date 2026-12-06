@@ -23,11 +23,14 @@ run is a check that goes unnoticed until CI reddens.
 from __future__ import annotations
 
 import ast
+import re
+import shlex
 from pathlib import Path, PurePosixPath
 
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 PACKAGES = ("chimera", "nn", "tools", "tests", "strategies")
@@ -207,18 +210,21 @@ def test_mtf_source_asks_for_the_datetime_dtype():
 
 
 LOCK = REPO / "requirements-lock.txt"
+HASHED_PIN = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*==[A-Za-z0-9.+!_-]+(?:\s+--hash=sha256:[0-9a-f]{64})+"
+)
 
 
-def test_the_lock_file_exists_and_pins_every_line():
+def test_the_lock_file_exists_and_hashes_every_pin():
     assert LOCK.is_file(), "requirements-lock.txt is missing"
     pins = [
         line.strip()
-        for line in LOCK.read_text(encoding="utf-8").splitlines()
+        for line in LOCK.read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
     assert pins, "the lock file declares no dependency"
-    unpinned = [p for p in pins if "==" not in p]
-    assert not unpinned, f"these lines are not pinned to an exact version: {unpinned}"
+    unpinned = [pin.split()[0] for pin in pins if not HASHED_PIN.fullmatch(pin)]
+    assert not unpinned, f"dependencies without an exact version and SHA-256: {unpinned}"
     names = {p.split("==")[0].lower().replace("_", "-") for p in pins}
     # Everything `chimera/` imports at runtime has to be in the locked set.
     for core in ("numpy", "pandas", "pyarrow", "requests", "prometheus-client"):
@@ -228,7 +234,17 @@ def test_the_lock_file_exists_and_pins_every_line():
 
 def test_the_lock_file_is_used_by_ci():
     workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "-r requirements-lock.txt" in workflow, "CI does not install from the lock"
+    jobs = yaml.safe_load(workflow)["jobs"]
+    lock_installs = [
+        shlex.split(line, comments=True)
+        for job in jobs.values()
+        for step in job.get("steps", [])
+        for line in step.get("run", "").replace("\\\n", " ").splitlines()
+        if LOCK.name in line.split("#", 1)[0]
+    ]
+    assert lock_installs, "CI does not install from the lock"
+    unchecked = [command for command in lock_installs if "--require-hashes" not in command]
+    assert not unchecked, f"CI lock installs missing --require-hashes: {unchecked}"
     assert "windows-latest" in workflow, "the test matrix does not cover Windows"
     assert "ubuntu-latest" in workflow
 
