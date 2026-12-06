@@ -49,7 +49,7 @@ from typing import Any, Callable, Mapping
 
 from chimera.carry.ledger import CarryLedger, LoadOutcome
 from chimera.demo.config import COUNT_LIMITS, DemoConfig, DemoLimits
-from chimera.demo.risk_continuity import assess_risk_continuity
+from chimera.demo.risk_continuity import assess_risk_continuity, risk_state_hash
 from chimera.persistence import raise_persistence_failure
 from chimera.risk import RiskEngine, RiskLimits, RiskStateLoad
 
@@ -314,6 +314,20 @@ def ledger_equity(state_dir: Path | str, *, capital: Decimal | float) -> Decimal
         return None
     last = ledger.state.last_equity
     return Decimal(capital) if last is None else last
+
+
+def pending_funding_equity_mark(engine: RiskEngine, ledger: CarryLedger) -> bool:
+    """Whether startup must let the funding recovery verify an interrupted mark."""
+    state = ledger.state
+    slot = state.funding_evidence
+    if slot is None or slot["instant_ns"] not in state.settled or state.last_equity is None:
+        return False
+    mark = slot.get("risk_mark")
+    return (
+        mark is not None
+        and float(state.last_equity) != engine.state.equity
+        and mark["before_hash"] == risk_state_hash(engine.snapshot())
+    )
 
 
 def seed_or_reconcile_equity(
@@ -602,6 +616,11 @@ def build_risk_engine(
         # reconciliation then, looking at the switch later in `start()` as it
         # already did for this case.
         engine.hold_for_continuity_adjudication()
+        return engine
+    ledger = CarryLedger.open(root / "carry_ledger.json", capital=Decimal(capital))
+    if pending_funding_equity_mark(engine, ledger):
+        # A booking can leave the journal's risk hash current (e.g. funding
+        # with no guard change) but its marked ledger ahead of risk.json.
         return engine
     engine.check_kill_switch()
     seed_or_reconcile_equity(engine, capital=capital, state_dir=root)

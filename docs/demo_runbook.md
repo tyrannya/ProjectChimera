@@ -382,8 +382,13 @@ cleared only once the record is verifiably in the log. A start that finds a
 slot whose settlement is booked with no record writes the record from it, and
 believes the slot only against what it can check independently: the
 recorder's own settlement row, the booked minute's own recorded digests, the
-ledger's own per-side movement since the log's last `FUNDING` record, and
-Aegis's guard proved from the slot's recorded prior. No operator action is
+ledger's own per-side movement since the last recorded booking, and Aegis's
+guard proved from the slot's recorded prior. The per-side baseline includes
+completed legacy torn resolutions after the latest `FUNDING` totals. If the
+process also missed persisting the new equity to Aegis, the booked save
+contains the preceding Aegis hash and original mark time. Recovery verifies
+that hash and applies the saved mark at its original UTC time before writing
+the record. No operator action is
 required and none exists; the record carries the settlement's own evidence and
 its `runner_now_ns` is the recovery start's, which is what a restart's records
 always carry. Three halts name what the step refused, and none has a clearing

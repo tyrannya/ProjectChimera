@@ -86,6 +86,7 @@ from chimera.demo.risk_continuity import (
 from chimera.demo.risk_wiring import (
     is_equity_reconciliation_halt,
     ledger_equity,
+    pending_funding_equity_mark,
     risk_limits,
     seed_or_reconcile_equity,
 )
@@ -747,7 +748,10 @@ class DemoRunner:
             # might have had to preserve. The kill switch is looked at below, as
             # it always was for this case.
             self.risk.release_continuity_hold()
-            seed_or_reconcile_equity(self.risk, capital=self.capital, state_dir=self.state_dir)
+            if not pending_funding_equity_mark(self.risk, self.position.ledger):
+                seed_or_reconcile_equity(
+                    self.risk, capital=self.capital, state_dir=self.state_dir
+                )
 
         self._append(
             RecordKind.STARTUP,
@@ -1082,6 +1086,11 @@ class DemoRunner:
             if ledger.clear_funding_evidence(instant_ns):
                 self._save_ledger()
             return None
+        if instant_ns not in self.position.booked_settlement_instants():
+            return (
+                "funding_evidence_unverifiable: the carry ledger booked the settlement "
+                f"at {instant_ns} but the perpetual executor did not"
+            )
 
         # Booked here, no record: re-evidence. The recorder's own row first.
         row = self._settlement_row(instant_ns)
@@ -1139,10 +1148,9 @@ class DemoRunner:
                 )
         # The flow, recomputed from the slot's inputs (amendment A10's sign
         # table: cash_flow = -sign(side) * notional * rate) and cross-checked
-        # against the ledger's own per-side movement since the log's last
-        # FUNDING record. The serialization guard guarantees no other
-        # settlement can have booked under a standing slot, so the movement
-        # isolates exactly this one.
+        # against the ledger's own per-side movement since the last recorded
+        # booking. That baseline includes legacy operator re-books. A standing
+        # slot prevents further bookings until this one has a record.
         quantity = Decimal(str(slot["quantity"]))
         sign = 1 if slot["side"] == "LONG" else -1
         flow = (
@@ -1150,7 +1158,7 @@ class DemoRunner:
             * (quantity * Decimal(str(slot["mark_price"])))
             * Decimal(str(slot["rate"]))
         )
-        anchor_paid, anchor_received = self._last_funding_totals()
+        anchor_paid, anchor_received = self._last_funding_totals(instant_ns)
         paid = ledger.state.funding_paid - anchor_paid
         received = ledger.state.funding_received - anchor_received
         if (paid, received) != (
@@ -1216,6 +1224,20 @@ class DemoRunner:
                 "and no equity it ever valued, so the record's ledger_effect has "
                 "nothing truthful to quote"
             )
+        if float(equity) != self.risk.state.equity:
+            if not pending_funding_equity_mark(self.risk, ledger):
+                return (
+                    "funding_evidence_unverifiable: the carry ledger's equity differs from "
+                    "Aegis and the evidence slot does not prove an interrupted equity mark"
+                )
+            marked_at = slot["risk_mark"]["at_ns"]
+            if marked_at > self.clock.now_ns:
+                return (
+                    "funding_evidence_unverifiable: "
+                    "the equity mark is ahead of the decision clock"
+                )
+            booked_at = datetime.fromtimestamp(marked_at // 1_000_000_000, timezone.utc)
+            self.risk.update_equity(float(equity), now=booked_at)
         from types import SimpleNamespace
 
         payload = self._funding_payload(
@@ -1299,22 +1321,44 @@ class DemoRunner:
                 return True
         return False
 
-    def _last_funding_totals(self) -> tuple[Decimal, Decimal]:
-        """The log's last FUNDING record's running totals, or zero when none."""
+    def _last_funding_totals(self, pending_instant_ns: int) -> tuple[Decimal, Decimal]:
+        """The last running totals plus any later, completed legacy re-books."""
+        paid = received = ZERO
+        counted = {pending_instant_ns}
+        settled = self.position.ledger.state.settled
         for record in reversed(list(self._log_records())):
-            if record.get("kind") != RecordKind.FUNDING.value:
+            if record.get("kind") == RecordKind.FUNDING.value:
+                funding = record.get("funding")
+                if isinstance(funding, Mapping):
+                    try:
+                        return (
+                            paid + Decimal(str(funding["funding_paid_total"])),
+                            received + Decimal(str(funding["funding_received_total"])),
+                        )
+                    except (KeyError, TypeError, ValueError, ArithmeticError):
+                        continue
+            operator = record.get("operator")
+            if (
+                record.get("kind") != RecordKind.OPERATOR.value
+                or not isinstance(operator, Mapping)
+                or operator.get("kind") != "funding_booking_torn"
+                or operator.get("phase") != "completed"
+            ):
                 continue
-            funding = record.get("funding")
-            if not isinstance(funding, Mapping):
+            rebook = operator.get("rebook")
+            if not isinstance(rebook, Mapping):
                 continue
             try:
-                return (
-                    Decimal(str(funding["funding_paid_total"])),
-                    Decimal(str(funding["funding_received_total"])),
-                )
+                instant = int(rebook["instant_ns"])
+                flow = Decimal(str(rebook["cash_flow"]))
             except (KeyError, TypeError, ValueError, ArithmeticError):
                 continue
-        return ZERO, ZERO
+            if instant not in settled or instant in counted or not flow.is_finite():
+                continue
+            counted.add(instant)
+            paid += max(-flow, ZERO)
+            received += max(flow, ZERO)
+        return paid, received
 
     def self_check(self, *, allow_dirty: bool = False) -> str | None:
         """Section 8.1's SELF_CHECK row. Returns a reason, or None if sound.
@@ -3278,6 +3322,7 @@ class DemoRunner:
                 )
 
             mark = self.position.mark_to_market(state)
+            self._note_funding_risk_mark(instant_ns)
             # Section 9.3's order: state files, then the record, then the head.
             # HOISTED above the dispute check: `settle_funding` has already
             # booked the flow and `mark_to_market` has already moved the equity
@@ -3330,6 +3375,21 @@ class DemoRunner:
                 self._save_ledger()
             self.save_state()
         return None
+
+    def _note_funding_risk_mark(self, instant_ns: int) -> None:
+        """Bind the saved ledger mark to the exact Aegis state it may replace."""
+        ledger = self.position.ledger
+        slot = ledger.state.funding_evidence
+        if slot is not None and slot["instant_ns"] == instant_ns:
+            ledger.note_funding_evidence(
+                {
+                    **slot,
+                    "risk_mark": {
+                        "before_hash": _risk_hash(self.risk),
+                        "at_ns": self.clock.now_ns,
+                    },
+                }
+            )
 
     def _funding_payload(
         self,
@@ -4254,6 +4314,8 @@ class DemoRunner:
         equity = self.position.ledger.state.last_equity
         if state is not None:
             equity = self.position.mark_to_market(state).equity
+            if kind == "funding_booking_torn":
+                self._note_funding_risk_mark(int(booked["instant_ns"]))
         self._save_ledger()
         if state is not None and self._ledger_may_speak():
             self.risk.update_equity(float(equity))

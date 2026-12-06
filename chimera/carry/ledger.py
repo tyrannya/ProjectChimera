@@ -31,6 +31,7 @@ import logging
 import os
 import stat
 from dataclasses import dataclass, field, replace
+import re
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -518,9 +519,8 @@ def _aegis_funding_before(raw: Any) -> dict[str, Any] | None:
 
 #: The exact key set a version 4 ``funding_evidence`` slot carries: the
 #: settlement's identity and economics, the window and minute it was booked in
-#: and under, and Aegis's funding guard before it. Strict on purpose -- a slot
-#: this build cannot name exactly is a slot it cannot verify, and a slot it
-#: cannot verify is refused rather than partially believed.
+#: and under, and Aegis's funding guard before it. The optional risk_mark is
+#: added by the save that marks the booked settlement.
 FUNDING_EVIDENCE_FIELDS: frozenset[str] = frozenset(
     {
         "instant_ns",
@@ -552,7 +552,7 @@ def _funding_evidence(raw: Any) -> dict[str, Any] | None:
     """
     if raw is None:
         return None
-    if not isinstance(raw, Mapping) or set(raw) != FUNDING_EVIDENCE_FIELDS:
+    if not isinstance(raw, Mapping) or set(raw) - {"risk_mark"} != FUNDING_EVIDENCE_FIELDS:
         raise LedgerError(f"funding_evidence holds a malformed value: {raw!r}")
     instant = raw["instant_ns"]
     opened = raw["open_instant_ns"]
@@ -580,6 +580,17 @@ def _funding_evidence(raw: Any) -> dict[str, Any] | None:
         value = raw[name]
         if not isinstance(value, str) or not value:
             raise LedgerError(f"funding_evidence holds a malformed value: {raw!r}")
+    if "risk_mark" in raw:
+        mark = raw["risk_mark"]
+        if (
+            not isinstance(mark, Mapping)
+            or set(mark) != {"before_hash", "at_ns"}
+            or not isinstance(mark["before_hash"], str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", mark["before_hash"]) is None
+            or type(mark["at_ns"]) is not int
+            or mark["at_ns"] < 0
+        ):
+            raise LedgerError(f"funding_evidence holds a malformed risk mark: {mark!r}")
     return dict(raw)
 
 
@@ -1086,12 +1097,7 @@ class CarryLedger:
         in. Nothing here computes or rewrites a value: this ledger is the
         durable witness, not the authority.
         """
-        if set(evidence) != FUNDING_EVIDENCE_FIELDS:
-            raise LedgerError(
-                f"funding_evidence must hold exactly {sorted(FUNDING_EVIDENCE_FIELDS)}; "
-                f"got {sorted(evidence)}"
-            )
-        self.state.funding_evidence = dict(evidence)
+        self.state.funding_evidence = _funding_evidence(evidence)
 
     def clear_funding_evidence(self, instant_ns: int) -> bool:
         """Forget the evidence slot for the settlement at ``instant_ns``, and no

@@ -35,8 +35,9 @@ from typing import Any, Iterator
 import pytest
 
 from chimera.carry.ledger import LEDGER_SCHEMA, CarryLedger
+from chimera.demo.reports import daily_report
 from chimera.demo.risk_continuity import risk_state_hash
-from chimera.demo.runner import DemoRunner, RunnerError, RunnerState
+from chimera.demo.runner import DemoRunner, RecordKind, RunnerError, RunnerState
 from chimera.futures.executor import FuturesExecutor
 
 from demo_harness import DAY, build
@@ -366,6 +367,65 @@ CASES = [
     for origin in ("resumed", "plain")
     for when in ("after", "before")
 ]
+
+
+def test_funding_recovery_after_a_legacy_torn_resolution(worlds, tmp_path, monkeypatch):
+    world, first_ms = worlds["paid"]
+    live = tmp_path / "live"
+    first_minute = first_ms + 59 * 60_000
+    second_minute = first_ms + SETTLEMENT * 60_000
+    runner = world.runner(live)
+    runner.start()
+    runner.catch_up(now_ms=first_minute - 60_000)
+    faults = Faults()
+    with instrumented(faults), kill_at_the_note(faults, "after"), pytest.raises(Killed):
+        runner.tick(first_minute)
+    runner.log.close()
+
+    # Version 3 persisted the Aegis guard without the record evidence.
+    ledger_path = live / "carry_ledger.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["schema"] = "chimera.carry-ledger/3"
+    ledger.pop("funding_evidence")
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    _resolve(world, live)
+    first_ns = _settlement_ns(first_ms, 1)
+    second_ns = _settlement_ns(first_ms, 2)
+    assert _bookings(live, first_ns) == (0, 1)
+
+    runner = world.runner(live)
+    assert runner.start() is RunnerState.HALT
+    runner.resume(NOTE)
+    runner.catch_up(now_ms=second_minute - 60_000)
+    runner.shutdown("ready for the second settlement")
+    control_dir = copy_state(live, tmp_path / "control")
+    control = world.runner(control_dir)
+    assert control.start() is RunnerState.READY
+    control.tick(second_minute)
+
+    booking = world.runner(live)
+    assert booking.start() is RunnerState.READY
+    append = booking._append
+
+    def die_before_funding_record(kind, minute_ns, payload):
+        if kind is RecordKind.FUNDING:
+            raise Killed("second settlement persisted before append")
+        return append(kind, minute_ns, payload)
+
+    monkeypatch.setattr(booking, "_append", die_before_funding_record)
+    with pytest.raises(Killed):
+        booking.tick(second_minute)
+    booking.log.close()
+
+    recovered = world.runner(live)
+    assert recovered.start() is RunnerState.READY, recovered.halt_reason
+    recovered.catch_up(now_ms=second_minute)
+    assert _bookings(live, first_ns) == (0, 1)
+    assert _bookings(live, second_ns) == (1, 0)
+    assert economics(recovered) == economics(control)
+    assert _aegis(recovered) == _aegis(control)
+    assert daily_report(live, DAY)["funding"] == daily_report(control_dir, DAY)["funding"]
+    assert check_log(live) == []
 
 
 def _id(case: tuple[str, ...]) -> str:

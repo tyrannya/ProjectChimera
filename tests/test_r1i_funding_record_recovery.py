@@ -54,9 +54,11 @@ from typing import Any
 
 import pytest
 
+from chimera.demo.decision_log import verify_log
 from chimera.demo.fixtures import MinuteShape
+from chimera.demo.reports import daily_report
 from chimera.demo.runner import RecordKind, RunnerState
-from tests.demo_harness import DAY
+from tests.demo_harness import DAY, NEXT_DAY
 from tests.test_r1g_recorder_runner_cadence import (
     DUE,
     INSTANT,
@@ -64,6 +66,7 @@ from tests.test_r1g_recorder_runner_cadence import (
     funding_world,
     held_over_the_instant,
     legs,
+    m,
     settle_off_schedule,
     spike_mark,
     window_through,
@@ -258,6 +261,14 @@ def stores(where: Path) -> dict[str, Any]:
     }
 
 
+def assert_stores_match(live: Path, control: Path) -> None:
+    actual, expected = stores(live), stores(control)
+    # updated_at records the persist time, which can differ after a restart.
+    for snapshot in (actual, expected):
+        snapshot["risk"].pop("updated_at")
+    assert actual == expected
+
+
 def assert_one_truthful_record(
     where: Path, records: list[dict[str, Any]], expected: dict[str, Any]
 ) -> None:
@@ -344,10 +355,11 @@ def test_a_crash_inside_the_booking_keeps_one_funding_record(
     assert_one_truthful_record(tmp_path / "live", third.records(), expected)
 
     # A second recovery finds nothing left to do.
+    recovered_stores = stores(tmp_path / "live")
     fourth = again_twin(tmp_path / "live")
     fourth.runner.start()
     assert len(funding_block(fourth.records())) == 1
-    assert stores(tmp_path / "live") == stores(tmp_path / "live")
+    assert stores(tmp_path / "live") == recovered_stores
 
 
 def test_the_torn_window_resolves_to_one_record_too(tmp_path, monkeypatch):
@@ -541,8 +553,6 @@ def test_the_daily_report_of_a_re_evidenced_campaign_is_the_controls(tmp_path, m
     settlement count, cumulative close, and the record count -- is exactly the
     uninterrupted control's: the recovery adds the evidence the crash lost,
     and moves no money the report can see."""
-    from chimera.demo.reports import daily_report
-
     flattened_under_the_switch(tmp_path / "live")
     twin_of(tmp_path / "live", tmp_path / "control")
     control = switch_world(tmp_path / "control")
@@ -565,3 +575,108 @@ def test_the_daily_report_of_a_re_evidenced_campaign_is_the_controls(tmp_path, m
     assert (
         recovered["records_of_kind_FUNDING"] == reference["records_of_kind_FUNDING"]
     ), "the re-evidenced record is the day's one FUNDING record, no more"
+
+
+@pytest.mark.parametrize("point", ["after_ledger_save", "after_update_equity"])
+def test_funding_recovered_after_midnight_matches_the_booking_day(
+    tmp_path, monkeypatch, point
+):
+    live = tmp_path / "live"
+    reference = tmp_path / "control"
+    flattened_under_the_switch(live)
+    twin_of(live, reference)
+    control = switch_world(reference)
+    assert control.runner.start() is RunnerState.HALT
+
+    booking = switch_world(live)
+    disarm = arm(monkeypatch, booking.runner, point)
+    with pytest.raises(Killed):
+        booking.runner.start()
+    disarm()
+    booking.runner.log.close()
+
+    restarted = switch_world(live)
+    assert restarted.runner.start(now_ns=m(1440) * 1_000_000) is RunnerState.HALT
+    assert restarted.runner.halt_reason == control.runner.halt_reason
+    assert_one_truthful_record(live, restarted.records(), funding_block(control.records())[0])
+    assert_stores_match(live, reference)
+    for day in (DAY, NEXT_DAY):
+        assert (
+            daily_report(restarted.state_dir, day)["funding"]
+            == daily_report(control.state_dir, day)["funding"]
+        )
+    assert verify_log(restarted.runner.log.log_dir).ok
+    assert (restarted.runner.log.log_dir / f"{NEXT_DAY}.ndjson").is_file()
+
+
+@pytest.mark.parametrize("commit_record", [False, True])
+@pytest.mark.parametrize("booking_point", ["at_append", "after_ledger_save"])
+def test_a_second_death_inside_funding_recovery_is_idempotent(
+    tmp_path, monkeypatch, commit_record, booking_point
+):
+    live = tmp_path / "live"
+    reference = tmp_path / "control"
+    # This leaves the asymmetric-close SELF_CHECK path in charge of recovery.
+    dead_between_touch_and_flatten(live)
+    twin_of(live, reference)
+    control = recovery_world(reference)
+    assert control.runner.start() is RunnerState.HALT
+
+    booking = recovery_world(live)
+    disarm = arm(monkeypatch, booking.runner, booking_point, die_at_call=2)
+    with pytest.raises(Killed):
+        booking.runner.start()
+    disarm()
+    booking.runner.log.close()
+
+    retry = recovery_world(live)
+    append = retry.runner._append
+
+    def die_during_recovery(kind, minute_ns, payload):
+        if kind is RecordKind.FUNDING:
+            if commit_record:
+                append(kind, minute_ns, payload)
+            raise Killed
+        return append(kind, minute_ns, payload)
+
+    monkeypatch.setattr(retry.runner, "_append", die_during_recovery)
+    with pytest.raises(Killed):
+        retry.runner.start()
+    retry.runner.log.close()
+    assert len(funding_block(retry.records())) == int(commit_record)
+
+    restarted = recovery_world(live)
+    assert restarted.runner.start() is RunnerState.HALT
+    assert "asymmetric_close" in restarted.runner.halt_reason
+    assert_one_truthful_record(live, restarted.records(), funding_block(control.records())[0])
+    assert_stores_match(live, reference)
+    assert (
+        daily_report(restarted.state_dir, DAY)["funding"]
+        == daily_report(control.state_dir, DAY)["funding"]
+    )
+    assert verify_log(restarted.runner.log.log_dir).ok
+
+
+def test_funding_recovery_preserves_a_risk_file_with_a_different_equity_hash(
+    tmp_path, monkeypatch
+):
+    live = tmp_path / "live"
+    flattened_under_the_switch(live)
+    booking = switch_world(live)
+    disarm = arm(monkeypatch, booking.runner, "after_ledger_save")
+    with pytest.raises(Killed):
+        booking.runner.start()
+    disarm()
+    booking.runner.log.close()
+
+    risk_file = booking.state_dir / "risk.json"
+    snapshot = json.loads(risk_file.read_text(encoding="utf-8"))
+    snapshot["equity"] -= 1
+    risk_file.write_text(json.dumps(snapshot), encoding="utf-8")
+    unverified = risk_file.read_bytes()
+
+    restarted = switch_world(live)
+    assert restarted.runner.start() is RunnerState.HALT
+    assert not funding_block(restarted.records())
+    assert risk_file.read_bytes() == unverified
+    assert stores(live)["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
