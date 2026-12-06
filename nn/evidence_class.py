@@ -49,6 +49,7 @@ import json
 import posixpath
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -212,8 +213,10 @@ BLOCK_STATUS_KEY = "block_status"
 #: Front-door documents use both Markdown links and bare repository paths.
 ARTIFACT_PATH = r"(?<![\w/])artifacts/[A-Za-z0-9_./-]+"
 MARKDOWN_DESTINATION = r"<[^>\n]+>|[^\s)]+"
+REFERENCE_START = re.compile(r" {0,3}\[([^\]]+)\]:\s*")
+MARKDOWN_TITLE = r""""[^"]*"|'[^']*'|\([^)]*\)"""
 REFERENCE_DEFINITION = re.compile(
-    rf"^ {{0,3}}\[([^\]]+)\]:\s*({MARKDOWN_DESTINATION})(?:\s+.*)?$"
+    rf"{REFERENCE_START.pattern}({MARKDOWN_DESTINATION})(?:\s+(?:{MARKDOWN_TITLE}))?\s*"
 )
 CITATION_TOKEN = re.compile(
     rf"\[(?P<label>[^\[\]\n]+)\]"
@@ -221,11 +224,14 @@ CITATION_TOKEN = re.compile(
     rf"|\[(?P<reference>[^\]\n]*)\])?"
     rf"|(?P<bare>{ARTIFACT_PATH})"
 )
-CITATION_MARKER = re.compile(r"\x00(\d+)\x00")
 MARKDOWN_ROW = re.compile(r"^\s*(?:\||#{1,6}\s)")
-MARKDOWN_ITEM = re.compile(r"^\s*(?:[-+*]\s|\d+[.)]\s|>\s)")
+MARKDOWN_ITEM = re.compile(r"^\s*(?:[-+*]\s|\d+[.)]\s)")
+MARKDOWN_QUOTE = re.compile(r"(?: {0,3}>[ \t]?)+")
 MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 EMPHASIS = re.compile(r"(?<!\w)[*_]{1,3}(?=\S)|(?<=\S)[*_]{1,3}(?!\w)")
+SENTENCE = re.compile(r".+?(?:(?<=[.!?;])(?=\s)|$)")
+COMMA_ASIDE = re.compile(r",\s*(?P<aside>[^,\s][^,]*),\s*$")
+COORDINATOR = re.compile(r"(?:and|or|but|yet|so)\b", re.IGNORECASE)
 
 #: How a document may *not* describe an artifact that is not PROSPECTIVE. Each
 #: entry is an affirmative claim that the cited artifact IS prospective
@@ -237,7 +243,7 @@ EMPHASIS = re.compile(r"(?<!\w)[*_]{1,3}(?=\S)|(?<=\S)[*_]{1,3}(?!\w)")
 #: ``current_development_plan.md`` says "never as pristine prospective
 #: evidence", ``p4_preregistration.md`` says "cannot produce confirmatory
 #: evidence" -- every one of them true, and a pattern that fired on the phrase
-#: alone would forbid the truth along with the error. Hence :data:`NEGATORS`.
+#: alone would forbid the truth along with the error.
 PROSPECTIVE_CITATION_PATTERNS: tuple[str, ...] = (
     r"is prospective evidence",
     r"are prospective evidence",
@@ -267,38 +273,37 @@ RESULT_CITATION_PATTERNS: tuple[str, ...] = (
     r"its result",
 )
 
-#: Words introducing a denial before the claim in the same clause.
-NEGATORS: tuple[str, ...] = (
-    r"\bno\b",
-    r"\bnot\b",
-    r"\bnever\b",
-    r"\bcannot\b",
-    r"\bnone\b",
-    r"\bneither\b",
-    r"\bwithout\b",
-    r"\bnon-",
-    r"\bmay not\b",
-    r"\bforbid",
-    r"\brefuses?\b",
+NEGATIVE_SUBJECT = re.compile(r"\s*(?:(?:and|but|or|so|yet)\s+)?(?:no|none|neither)\b", re.I)
+NEGATIVE_VERB = re.compile(
+    r"\b(?:not(?!\s+only\b)|never|cannot|forbids?|refuses?)\b", re.IGNORECASE
 )
-
-
-def _negated(line: str) -> bool:
-    """Whether the line denies rather than asserts."""
-    return any(re.search(pattern, line, re.IGNORECASE) for pattern in NEGATORS)
 
 
 def _reference_key(label: str) -> str:
     return " ".join(label.split()).casefold()
 
 
+def _quote_line(line: str) -> tuple[int, str]:
+    prefix = MARKDOWN_QUOTE.match(line)
+    return (prefix[0].count(">"), line[prefix.end() :]) if prefix else (0, line)
+
+
 def _markdown_blocks(text: str) -> tuple[list[str], dict[str, str]]:
-    """Keep wrapped prose together and table rows and list items separate."""
+    """Keep wrapped prose together within paragraphs, lists and explicit quotes."""
     blocks: list[str] = []
     paragraph: list[str] = []
     references: dict[str, str] = {}
     fence = ""
-    for line in (*text.splitlines(), ""):
+    quote_depth = 0
+    lines = [_quote_line(line) for line in (*text.splitlines(), "")]
+    consumed = -1
+    for index, (depth, line) in enumerate(lines):
+        if index == consumed:
+            continue
+        if fence and depth > quote_depth:
+            continue
+        if fence and depth < quote_depth:
+            fence = ""
         fence_match = MARKDOWN_FENCE.match(line)
         if fence:
             if (
@@ -309,11 +314,27 @@ def _markdown_blocks(text: str) -> tuple[list[str], dict[str, str]]:
                 fence = ""
             continue
         definition = REFERENCE_DEFINITION.fullmatch(line)
+        if not definition and REFERENCE_START.fullmatch(line):
+            next_depth, continuation = lines[index + 1]
+            if depth == next_depth:
+                definition = REFERENCE_DEFINITION.fullmatch(f"{line} {continuation.strip()}")
+                if definition:
+                    consumed = index + 1
         row = MARKDOWN_ROW.match(line)
-        if not line.strip() or fence_match or definition or row or MARKDOWN_ITEM.match(line):
+        if (
+            depth > quote_depth
+            or not line.strip()
+            or fence_match
+            or definition
+            or row
+            or MARKDOWN_ITEM.match(line)
+        ):
             if paragraph:
                 blocks.append(" ".join(paragraph))
                 paragraph.clear()
+        # A plain continuation line can omit the quote prefix.
+        if not paragraph:
+            quote_depth = depth
         if fence_match:
             fence = fence_match[1]
         elif definition:
@@ -344,40 +365,77 @@ def _artifact_link(document: str, destination: str) -> str | None:
     return path if path.startswith("artifacts/") else None
 
 
-def _mark_citations(
-    block: str, document: str, references: dict[str, str]
-) -> tuple[str, list[str]]:
-    """Mask paths before matching prose, so a URL cannot contain a negator."""
-    paths: list[str] = []
+@dataclass(frozen=True)
+class _Citation:
+    path: str
+    start: int
+    end: int
 
-    def replace(token: re.Match[str]) -> str:
+
+def _citation_prose(
+    block: str, document: str, references: dict[str, str]
+) -> tuple[str, list[_Citation]]:
+    """Remove destinations and mask bare paths while retaining visible link labels."""
+    parts: list[str] = []
+    citations: list[_Citation] = []
+    cursor = offset = 0
+    for token in CITATION_TOKEN.finditer(block):
+        prefix = EMPHASIS.sub("", block[cursor : token.start()])
+        visible = EMPHASIS.sub("", token["label"] or token[0])
         path = token["bare"]
         punctuation = ""
         if path is not None:
             bare_path = path.rstrip(".")
-            punctuation = path[len(bare_path) :]
-            path = posixpath.normpath(bare_path)
-            if not path.startswith("artifacts/"):
-                return token[0]
+            resolved = posixpath.normpath(bare_path)
+            path = resolved if resolved.startswith("artifacts/") else None
+            if path is not None:
+                punctuation = token["bare"][len(bare_path) :]
+                visible = "\x00"
         else:
             label = token["label"]
             destination = token["destination"] or references.get(
                 _reference_key(token["reference"] or label)
             )
             path = _artifact_link(document, destination) if destination else None
-            if path is None:
-                return label
-        marker = f"\x00{len(paths)}\x00"
-        paths.append(path)
-        return marker + punctuation
+            if re.fullmatch(ARTIFACT_PATH, visible.strip("`")):
+                visible = "\x00"
+        offset += len(prefix)
+        if path is not None:
+            citations.append(_Citation(path, offset, offset + len(visible)))
+        parts.extend((prefix, visible, punctuation))
+        offset += len(visible) + len(punctuation)
+        cursor = token.end()
+    parts.append(EMPHASIS.sub("", block[cursor:]))
+    return "".join(parts), citations
 
-    return EMPHASIS.sub("", CITATION_TOKEN.sub(replace, block)), paths
+
+def _predicate_start(
+    prose: str, sentence: re.Match[str], claim: re.Match[str], citations: list[_Citation]
+) -> int:
+    """Skip a paired comma aside immediately between a cited subject and its claim."""
+    aside = COMMA_ASIDE.search(prose, sentence.start(), claim.start())
+    if (
+        aside
+        and not COORDINATOR.match(aside["aside"])
+        and not any(citation.start == aside.start("aside") for citation in citations)
+        and any(
+            citation.end <= aside.start() and not prose[citation.end : aside.start()].strip()
+            for citation in citations
+        )
+    ):
+        return aside.start()
+    return claim.start()
 
 
-def _claim_markers(clause: str, claim: re.Match[str]) -> list[re.Match[str]]:
-    """Find the nearest subject, including directly coordinated citations."""
-    before = list(CITATION_MARKER.finditer(clause, 0, claim.start()))
-    after = list(CITATION_MARKER.finditer(clause, claim.end()))
+def _claim_citations(
+    prose: str, claim: re.Match[str], predicate: int, citations: list[_Citation]
+) -> list[_Citation]:
+    """Find the citation containing the claim or the nearest coordinated subjects."""
+    inside = [c for c in citations if c.start < claim.end() and claim.start() < c.end]
+    if inside:
+        return inside
+    before = [c for c in citations if c.end <= predicate]
+    after = [c for c in citations if c.start >= claim.end()]
     if before and (not after or claim[0].lower() != "the result is"):
         adjacent = before[::-1]
     else:
@@ -385,13 +443,13 @@ def _claim_markers(clause: str, claim: re.Match[str]) -> list[re.Match[str]]:
     if not adjacent:
         return []
     selected = [adjacent[0]]
-    for marker in adjacent[1:]:
-        left, right = sorted((selected[-1], marker), key=lambda item: item.start())
+    for citation in adjacent[1:]:
+        left, right = sorted((selected[-1], citation), key=lambda item: item.start)
         if not re.fullmatch(
-            r"\s*(?:,\s*(?:and|or)?|and|or)\s*", clause[left.end() : right.start()]
+            r"\s*(?:,\s*(?:and|or)?|and|or)\s*", prose[left.end : right.start], re.I
         ):
             break
-        selected.append(marker)
+        selected.append(citation)
     return selected
 
 
@@ -399,19 +457,34 @@ def _citations(
     blocks: list[str], document: str, references: dict[str, str], patterns: tuple[str, ...]
 ) -> Iterator[tuple[str, str]]:
     """Find explicit claims using the front-door documents' ordinary Markdown."""
-    claim_pattern = re.compile("|".join(patterns), re.IGNORECASE)
+    claim_pattern = re.compile(r"\b(?:" + "|".join(patterns) + r")\b", re.IGNORECASE)
     for block in blocks:
-        prose, paths = _mark_citations(block, document, references)
-        if not paths:
+        prose, citations = _citation_prose(block, document, references)
+        if not citations:
             continue
-        for clause in re.split(r"(?<=[.!?;])\s+", prose):
-            for claim in claim_pattern.finditer(clause):
-                if _negated(clause[: claim.start()]) or re.match(
-                    r"\s*[:=]\s*(?:no|none)\b", clause[claim.end() :], re.IGNORECASE
+        for sentence in SENTENCE.finditer(prose):
+            local = [
+                c for c in citations if c.start < sentence.end() and sentence.start() < c.end
+            ]
+            for claim in claim_pattern.finditer(prose, sentence.start(), sentence.end()):
+                predicate = _predicate_start(prose, sentence, claim, local)
+                subjects = _claim_citations(prose, claim, predicate, local)
+                if not subjects:
+                    continue
+                subject_start = min(claim.start(), min(c.start for c in subjects))
+                # Commas before the subject can end an unrelated introduction.
+                prefix = prose[sentence.start() : subject_start].rsplit(",", 1)[-1]
+                denial = prefix + prose[subject_start:predicate]
+                if (
+                    NEGATIVE_SUBJECT.match(denial)
+                    or NEGATIVE_VERB.search(denial)
+                    or re.match(
+                        r"\s*[:=]\s*(?:no|none)\b", prose[claim.end() : sentence.end()], re.I
+                    )
                 ):
                     continue
-                for marker in _claim_markers(clause, claim):
-                    yield paths[int(marker[1])], block
+                for subject in subjects:
+                    yield subject.path, block
 
 
 def declared_block_status(directory: Path) -> str | None:
@@ -430,9 +503,10 @@ def citation_problems(root: Path, documents: tuple[str, ...]) -> list[str]:
     block the verifier marked INVALID as a result.
 
     The class comes from the nearest manifest governing the cited path.
-    A block verdict also governs files below the block's directory.
-    Explicit claims use the phrase lists above, with links resolved against
-    the document and wrapped prose checked within its Markdown block.
+    An INVALID block verdict governs every file below the block's directory.
+    The check recognizes the listed phrases, directly coordinated subjects and
+    simple comma-delimited asides. Links are resolved against the document,
+    and wrapped prose is checked within its Markdown block.
     """
     root = Path(root)
     problems: list[str] = []
@@ -460,7 +534,7 @@ def citation_problems(root: Path, documents: tuple[str, ...]) -> list[str]:
 
         for cited, line in _citations(blocks, name, references, RESULT_CITATION_PATTERNS):
             statuses = (declared_block_status(d) for d in _manifest_directories(root, cited))
-            if next((status for status in statuses if status is not None), None) != INVALID:
+            if INVALID not in statuses:
                 continue
             problems.append(
                 f"{name}: cites {cited} as a result, but the verifier marked that "

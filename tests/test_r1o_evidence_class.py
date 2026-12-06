@@ -458,6 +458,8 @@ def test_citing_an_artifact_as_the_WRONG_deciding_class_is_refused(tmp_path: Pat
         "No part of artifacts/x is prospective evidence.",
         "artifacts/x is a non-PROSPECTIVE artifact, so it is not prospective evidence.",
         "The verifier refuses artifacts/x as prospective evidence.",
+        "[No part of the block](artifacts/x/a.json) is prospective evidence.",
+        "We found no omissions, and no part of [the block](artifacts/x/) is prospective evidence.",
     ],
 )
 def test_a_denial_is_not_a_claim(tmp_path: Path, line: str) -> None:
@@ -474,6 +476,8 @@ def test_a_denial_is_not_a_claim(tmp_path: Path, line: str) -> None:
         "artifacts/x is prospective evidence with no fees omitted.",
         "No additional fee applies; artifacts/x is prospective evidence.",
         "We found no fee omissions. artifacts/x is prospective evidence.",
+        "We found no omissions, and [Engineering](artifacts/x/a.json) is prospective evidence.",
+        "Without question, [Engineering](artifacts/x/a.json) is prospective evidence.",
     ],
 )
 def test_an_unrelated_negation_does_not_hide_an_affirmative_citation(
@@ -513,8 +517,33 @@ def test_a_line_with_a_claim_but_no_artifact_path_is_not_a_citation(tmp_path: Pa
         ("[Engineering](benchmark/eng/)\nis confirmatory evidence.", "confirmatory evidence"),
         ("[Engineering](benchmark/eng/) is **prospective evidence**.", "prospective evidence"),
         (
+            "[Engineering is prospective evidence](benchmark/eng/).",
+            "prospective evidence",
+        ),
+        ("[Engineering is](benchmark/eng/) prospective evidence.", "prospective evidence"),
+        (
+            "[`artifacts/benchmark/not-scored`](benchmark/eng/) is prospective evidence.",
+            "prospective evidence",
+        ),
+        (
+            "> [Engineering](benchmark/eng/) is\n> prospective evidence.",
+            "prospective evidence",
+        ),
+        (
+            "> [Engineering](benchmark/eng/) is\nprospective evidence.",
+            "prospective evidence",
+        ),
+        (
             "[Engineering][eng] is the result.\n\n[eng]: benchmark/eng/",
             "a result",
+        ),
+        (
+            "[Engineering][eng] is the result.\n\n[eng]:\n  benchmark/eng/",
+            "a result",
+        ),
+        (
+            "[Incomplete]:\nWe cite [Engineering](benchmark/eng/) as prospective evidence.",
+            "prospective evidence",
         ),
     ],
 )
@@ -531,6 +560,16 @@ def test_front_door_markdown_resolves_relative_evidence_links(
     problems = citation_problems(tmp_path, (document,))
     assert len(problems) == 1
     assert f"cites {directory} as {claim}" in problems[0]
+
+
+def test_quote_markers_inside_a_fence_do_not_expose_example_citations(tmp_path: Path) -> None:
+    write_artifact(tmp_path, "artifacts/eng", {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_doc(
+        tmp_path,
+        "```markdown\n> Example quote\n[Engineering](artifacts/eng/) is prospective evidence.\n```",
+    )
+
+    assert citation_problems(tmp_path, DOCS) == []
 
 
 def test_link_destination_owns_the_citation_even_with_a_path_as_its_label(
@@ -559,6 +598,43 @@ def test_a_context_link_does_not_inherit_the_evidence_claim(tmp_path: Path) -> N
     assert citation_problems(tmp_path, DOCS) == []
 
 
+@pytest.mark.parametrize("subject_class", [ENGINEERING, CONFIRMATORY])
+def test_a_context_aside_does_not_replace_the_cited_subject(
+    tmp_path: Path, subject_class: str
+) -> None:
+    subject = "artifacts/subject"
+    context = "artifacts/context"
+    context_class = CONFIRMATORY if subject_class == ENGINEERING else ENGINEERING
+    write_artifact(tmp_path, subject, {EVIDENCE_CLASS_KEY: subject_class})
+    write_artifact(tmp_path, context, {EVIDENCE_CLASS_KEY: context_class})
+    write_doc(
+        tmp_path,
+        f"[Subject]({subject}/data.json), published alongside "
+        f"[validation]({context}/data.json), is confirmatory evidence.",
+    )
+
+    problems = citation_problems(tmp_path, DOCS)
+    if subject_class == ENGINEERING:
+        assert len(problems) == 1, problems
+        assert f"cites {subject}/data.json as confirmatory evidence" in problems[0]
+    else:
+        assert problems == []
+
+
+def test_coordinated_citations_keep_their_own_classes(tmp_path: Path) -> None:
+    write_artifact(tmp_path, "artifacts/eng", {EVIDENCE_CLASS_KEY: ENGINEERING})
+    write_artifact(tmp_path, "artifacts/pro", {EVIDENCE_CLASS_KEY: PROSPECTIVE})
+    write_doc(
+        tmp_path,
+        "[Engineering](artifacts/eng/), and [Scored block](artifacts/pro/) "
+        "are prospective evidence.",
+    )
+
+    problems = citation_problems(tmp_path, DOCS)
+    assert len(problems) == 1, problems
+    assert "cites artifacts/eng as prospective evidence" in problems[0]
+
+
 def test_a_link_path_cannot_negate_the_evidence_claim(tmp_path: Path) -> None:
     directory = "artifacts/benchmark/non-prospective"
     write_artifact(tmp_path, directory, {EVIDENCE_CLASS_KEY: ENGINEERING})
@@ -574,6 +650,7 @@ def test_a_link_path_cannot_negate_the_evidence_claim(tmp_path: Path) -> None:
     [
         ("We consulted artifacts/campaign/block_03. The result is clear.", 0),
         ("The result is artifacts/campaign/block_03. See the chronology for context.", 1),
+        ("The result island is beside artifacts/campaign/block_03.", 0),
     ],
 )
 def test_a_bare_citation_keeps_the_sentence_boundary(
@@ -609,6 +686,17 @@ def test_a_nested_file_citation_uses_its_block_verdict(tmp_path: Path) -> None:
 
     problems = citation_problems(tmp_path, DOCS)
     assert len(problems) == 1
+    assert "marked that block INVALID" in problems[0]
+
+
+def test_a_child_manifest_cannot_override_its_enclosing_blocks_verdict(tmp_path: Path) -> None:
+    directory = "artifacts/campaign/block_03"
+    write_artifact(tmp_path, directory, {BLOCK_STATUS_KEY: INVALID})
+    write_artifact(tmp_path, f"{directory}/outputs", {BLOCK_STATUS_KEY: VALID})
+    write_doc(tmp_path, f"[Block summary]({directory}/outputs/data.json) is the result.")
+
+    problems = citation_problems(tmp_path, DOCS)
+    assert len(problems) == 1, problems
     assert "marked that block INVALID" in problems[0]
 
 
