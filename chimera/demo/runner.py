@@ -1240,7 +1240,7 @@ class DemoRunner:
                 # Record recovery persists the mark before attempting FUNDING.
                 # If that append failed, the acknowledged storage HALT can be
                 # the only difference from the saved after-state.
-                proof = self._risk_before_funding_emergency(None, mark["at_ns"])
+                proof = self._risk_before_funding_emergency(mark["at_ns"])
                 if (
                     proof is None
                     or self._funding_proof_hash(proof, mark) != mark["after_hash"]
@@ -1314,7 +1314,23 @@ class DemoRunner:
         proof_risk = self.risk
         live = _risk_hash(proof_risk)
         if live not in (before, after):
-            proof_risk = self._risk_before_funding_emergency(recorded["seq"], mark["at_ns"])
+            if recorded_hash == live:
+                # Record recovery can append under the same acknowledged HALT
+                # whose detached proof established the applied equity mark.
+                proof = self._risk_before_funding_emergency(
+                    mark["at_ns"], before_seq=recorded["seq"]
+                )
+                if (
+                    after is not None
+                    and proof is not None
+                    and self._funding_proof_hash(proof, mark) == after
+                    and float(equity) == self.risk.state.equity
+                ):
+                    return None
+                return refusal
+            proof_risk = self._risk_before_funding_emergency(
+                mark["at_ns"], after_seq=recorded["seq"]
+            )
             if proof_risk is None:
                 return refusal
             live = self._funding_proof_hash(proof_risk, mark)
@@ -1349,15 +1365,17 @@ class DemoRunner:
         )
 
     def _risk_before_funding_emergency(
-        self, funding_seq: int | None, mark_at_ns: int
+        self, mark_at_ns: int, *, after_seq: int | None = None, before_seq: int | None = None
     ) -> RiskEngine | None:
         """Undo an acknowledged persistence halt on a detached proof engine."""
         state = self.risk.state
         if not state.halted or not state.halt_reason.startswith("persistence_failure: "):
             return None
         for record in self._log_records():
-            if record["kind"] != RecordKind.OPERATOR.value or (
-                funding_seq is not None and record["seq"] <= funding_seq
+            if (
+                record["kind"] != RecordKind.OPERATOR.value
+                or (after_seq is not None and record["seq"] <= after_seq)
+                or (before_seq is not None and record["seq"] >= before_seq)
             ):
                 continue
             operator = record.get("operator")
@@ -1377,9 +1395,9 @@ class DemoRunner:
             ):
                 continue
             failed = slots[0]
-            if funding_seq is None:
-                # With no FUNDING record to establish order, require a failed
-                # journal append in record recovery at or after the mark time.
+            if after_seq is None:
+                # When recovering a missing record, the failure must have
+                # been a journal append in recovery at or after the mark time.
                 failure = failed["failure"]
                 at_ns = failed.get("runner_now_ns")
                 if (
