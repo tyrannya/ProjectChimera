@@ -31,6 +31,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from chimera.recorder.contract import GEN3_CONTRACT_ID, load_recorder_contract
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNBOOK = ROOT / "docs" / "demo_runbook.md"
 MAKEFILE = ROOT / "Makefile"
@@ -280,6 +282,9 @@ def test_the_runbook_uses_the_demo_kill_switch_path():
 def test_the_runbook_sends_operator_commands_to_the_systemd_campaign():
     module = "tools.demo_run"
     parser = getattr(import_module(module), PARSER_FACTORIES[module])()
+    recorder_root = load_recorder_contract(GEN3_CONTRACT_ID).storage_root(
+        "/var/lib/chimera/data"
+    )
     seen = set()
     for command in commands(RUNBOOK.read_text(encoding="utf-8")):
         tokens = shlex.split(command)
@@ -288,7 +293,7 @@ def test_the_runbook_sends_operator_commands_to_the_systemd_campaign():
         args = parser.parse_args(tokens[3:])
         if args.command in {"flatten", "resume", "resolve"}:
             assert args.state_dir == Path("/var/lib/chimera-demo")
-            assert args.root == Path("/var/lib/chimera/data")
+            assert args.root == recorder_root
             seen.add(args.command)
     assert seen == {"flatten", "resume", "resolve"}
 

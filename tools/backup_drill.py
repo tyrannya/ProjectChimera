@@ -1,20 +1,16 @@
 """R1-n's backup/restore drill: prove the backup restores, not that it exists.
 
     python -m tools.backup_drill \
-        --recorder-root /var/lib/chimera/data \
+        --recorder-root /var/lib/chimera/data/prospective/gen3 \
         --state-dir     /var/lib/chimera-demo \
         --archive       /backup/chimera-$(date -u +%Y%m%dT%H%M%SZ).tar.gz \
         --restore-to    /var/tmp/chimera-restore-drill
 
-WHAT A DRILL IS, AND WHY THE WORD MATTERS. An untested backup is a belief. The
-failure this guards against is not "nobody made a copy" -- it is the ordinary
-one where a copy exists, is made nightly, is monitored, and turns out at the
-worst possible moment to be missing the directory that mattered, or to have been
-written while a file was half-flushed, or to extract into a path nobody can use.
-So this tool does all three steps in one invocation and fails if the third
-disagrees with the first: archive the two roots, restore them somewhere else,
-and compare the restored files with the archive by SHA-256. A run that exits 0
-is a restore that was actually performed and checked, minutes ago, on this host.
+The tool archives the supplied roots, extracts them to a scratch directory and
+compares the restored file bytes with the archive by SHA-256. For quiescent
+roots or a consistent snapshot supplied by the operator, add --verify-source
+to compare the archive with a pre-capture source inventory and check the
+inventory again after archiving. This verifies copy and extraction integrity.
 
 WHAT IT BACKS UP. Two roots, which after R1-n belong to two different Unix
 accounts and are the only durable state the demo has:
@@ -36,12 +32,9 @@ anything. CI caught this; the first draft of this docstring named the file.
 
 WHAT IT DOES NOT DO, stated here rather than discovered during an incident:
 
-* it is not a snapshot. It reads a live tree, so a file being rewritten while
-  the archive walks past it can be captured mid-write. R1-h made every parquet
-  and manifest write a temp-file + fsync + rename, which is what makes this
-  acceptable: a reader -- including this one -- sees either the old file or the
-  new one, never half of either. The append-only logs can end at a partial last
-  line, and that is the honest state of an append-only log;
+* the default live-tree copy can contain complete files from different instants
+  and an append-only log can end at a partial last line. Source verification
+  relies on the operator to provide quiescent roots or a consistent snapshot;
 * it does not stop, pause or signal either service, and it must not: a backup
   that halts a campaign is a backup nobody will run;
 * it does not rotate, encrypt, or copy anything off the host. Where the archive
@@ -104,6 +97,10 @@ def digest_file(path: Path) -> str:
         return _digest_stream(handle)
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def digest_tree(root: Path) -> dict[str, str]:
     """Every regular file under ``root``, as relative path -> SHA-256.
 
@@ -113,7 +110,7 @@ def digest_tree(root: Path) -> dict[str, str]:
     at all -- so the honest thing is to notice them.
     """
     digests: dict[str, str] = {}
-    for current, dirs, files in os.walk(root):
+    for current, dirs, files in os.walk(root, onerror=_raise_walk_error):
         directory_links = [name for name in dirs if (Path(current) / name).is_symlink()]
         for name in files + directory_links:
             path = Path(current) / name
@@ -129,7 +126,9 @@ def archive(sources: Iterable[Source], destination: Path) -> Path:
     """Write a new gzipped tar of every source root."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        output = destination.open("xb")
+        output = open(
+            destination, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)
+        )
     except FileExistsError as exc:
         raise UnsafeDestinationError(
             f"refusing to archive: the destination already exists ({destination})"
@@ -264,7 +263,13 @@ def unsafe_archive(sources: Iterable[Source], destination: Path, target: Path) -
     return None
 
 
-def drill(sources: Sequence[Source], archive_path: Path, restore_to: Path) -> list[str]:
+def drill(
+    sources: Sequence[Source],
+    archive_path: Path,
+    restore_to: Path,
+    *,
+    verify_source: bool = False,
+) -> list[str]:
     """Archive, restore, compare. Returns the problems found, empty if clean."""
     if reason := unsafe_target(sources, restore_to):
         raise UnsafeDestinationError(f"refusing to restore: {reason}")
@@ -276,6 +281,13 @@ def drill(sources: Sequence[Source], archive_path: Path, restore_to: Path) -> li
         return [f"{label}: source root does not exist" for label in missing]
 
     restore_to.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        scratch = restore_to.lstat()
+        if scratch.st_uid != os.geteuid() or scratch.st_mode & 0o077:
+            raise UnsafeDestinationError(
+                f"refusing to restore: scratch must be owned by this user and have "
+                f"owner-only permissions ({restore_to})"
+            )
     # Reserve the scratch directory before archiving so a parallel drill cannot
     # pass the same emptiness check and extract into it at the same time.
     claim = restore_to / SCRATCH_CLAIM
@@ -291,15 +303,27 @@ def drill(sources: Sequence[Source], archive_path: Path, restore_to: Path) -> li
                 f"refusing to restore: the restore target must be an empty scratch "
                 f"directory ({restore_to})"
             )
+        before = (
+            {source.arcname: digest_tree(source.path) for source in sources}
+            if verify_source
+            else {}
+        )
         archive(sources, archive_path)
+        problems = []
+        for source in sources:
+            if verify_source and digest_tree(source.path) != before[source.arcname]:
+                problems.append(f"{source.arcname}: source files changed during capture")
         captured = _archive_digests(archive_path)
         restore(archive_path, restore_to)
-        problems = []
         for source in sources:
             label = source.arcname
             if label not in captured:
                 problems.append(f"{label}: the archive is missing this source root")
                 continue
+            if verify_source and captured[label] != before[label]:
+                problems.append(
+                    f"{label}: archive differs from the pre-capture source inventory"
+                )
             problems.extend(
                 _compare_restored(label, captured[label], restore_to, origin="in the archive")
             )
@@ -323,7 +347,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Archive the recorder root and the runner state, restore them "
         "elsewhere, and verify the restore byte for byte.",
     )
-    parser.add_argument("--recorder-root", type=Path, help="the recorder's storage root")
+    parser.add_argument(
+        "--recorder-root",
+        type=Path,
+        help="the contract-resolved recorder storage directory (e.g. BASE/prospective/gen3)",
+    )
     parser.add_argument("--state-dir", type=Path, help="the runner's state directory")
     parser.add_argument(
         "--archive",
@@ -335,7 +363,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--restore-to",
         type=Path,
         required=True,
-        help="an empty scratch directory to restore into; never a live root",
+        help="an empty, private scratch directory separate from the source roots",
+    )
+    parser.add_argument(
+        "--verify-source",
+        action="store_true",
+        help="verify source inventories before and after capture; use quiescent roots "
+        "or a consistent snapshot",
     )
     return parser
 
@@ -353,7 +387,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("give at least one of --recorder-root or --state-dir")
 
     try:
-        problems = drill(sources, args.archive, args.restore_to)
+        problems = drill(
+            sources, args.archive, args.restore_to, verify_source=args.verify_source
+        )
     except UnsafeDestinationError as exc:
         parser.error(str(exc))
     except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
@@ -370,9 +406,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     total = sum(len(files) for _, _, files in os.walk(args.restore_to))
+    source_check = " (source inventories verified)" if args.verify_source else ""
     print(
         f"backup drill passed: {len(sources)} root(s), {total} file(s) archived to "
-        f"{args.archive} and restored identical under {args.restore_to}"
+        f"{args.archive} and restored identical under {args.restore_to}{source_check}"
     )
     return 0
 

@@ -30,16 +30,21 @@ from __future__ import annotations
 
 import copy
 import shlex
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
-from tools import demo_run
+from chimera.recorder.contract import load_recorder_contract
+from tools import demo_run, recorder as recorder_cli
 
 REPO = Path(__file__).resolve().parents[1]
 
 RECORDER_UNIT = REPO / "deploy/systemd/chimera-recorder.service"
 DEMO_UNIT = REPO / "deploy/systemd/chimera-demo.service"
+COMPOSE = REPO / "docker-compose.yml"
 
 #: Directives that add to a unit's writable set. ``StateDirectory`` is relative
 #: to /var/lib, which is why it is expanded rather than compared as written.
@@ -194,17 +199,64 @@ def test_the_recorder_root_the_runner_reads_is_the_one_the_recorder_writes(
     Two accounts pointed at two different directories would not be a hardened
     runtime, it would be a runner reading an empty tree.
     """
-    recorder_root = next(
-        value.split("--base-dir")[1].split()[0]
-        for value in recorder["ExecStart"]
-        if "--base-dir" in value
+    recorder_args = recorder_cli.build_parser().parse_args(
+        shlex.split(recorder["ExecStart"][0])[3:]
     )
-    runner_reads = next(
-        value.split("--root")[1].split()[0] for value in demo["ExecStart"] if "--root" in value
-    )
-    assert recorder_root == runner_reads == "/var/lib/chimera/data"
-    assert recorder_root in writable_paths(recorder)
-    assert recorder_root not in writable_paths(demo)
+    runner_args = demo_run.build_parser().parse_args(shlex.split(demo["ExecStart"][0])[3:])
+    contract = load_recorder_contract(recorder_args.contract)
+    recorder_root = contract.storage_root(recorder_args.base_dir).as_posix()
+
+    assert runner_args.root.as_posix() == recorder_root
+    assert any(is_under(recorder_root, path) for path in writable_paths(recorder))
+    assert not overlapping({recorder_root}, writable_paths(demo))
+
+
+def test_compose_runner_reads_the_recorder_contract_root_on_its_read_only_volume() -> None:
+    services = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
+    recorder = services["recorder"]
+    demo = services["demo"]
+    recorder_args = recorder_cli.build_parser().parse_args(recorder["command"])
+    runner_args = demo_run.build_parser().parse_args(demo["command"])
+    contract = load_recorder_contract(recorder_args.contract)
+
+    assert runner_args.root == contract.storage_root(recorder_args.base_dir)
+    assert is_under(runner_args.root.as_posix(), recorder_args.base_dir.as_posix())
+    mount = f"recorder_data:{recorder_args.base_dir.as_posix()}"
+    assert mount in recorder["volumes"]
+    assert f"{mount}:ro" in demo["volumes"]
+
+
+@pytest.mark.parametrize("override", [[], ["DEMO_RECORDER_ROOT=/tmp/alternate-root"]])
+def test_make_separates_the_recorder_base_from_the_runner_root(override: list[str]) -> None:
+    make = shutil.which("make") or shutil.which("gmake")
+    if make is None:
+        pytest.skip("GNU Make is unavailable")
+
+    output = subprocess.run(
+        [
+            make,
+            "--no-print-directory",
+            "--dry-run",
+            "PYTHON=python",
+            "RECORDER_BASE_DIR=/tmp/recorder-base",
+            "DEMO_DAYS=2026-09-19",
+            *override,
+            "demo-run",
+            "demo-status",
+            "demo-replay-parity",
+            "recorder-run",
+        ],
+        cwd=REPO,
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.replace("\\\n", " ")
+    runner, status, parity, recorder = map(shlex.split, output.strip().splitlines())
+    root = "/tmp/alternate-root" if override else "/tmp/recorder-base/prospective/gen3"
+
+    for command in (runner, status, parity):
+        assert command[command.index("--root") + 1] == root
+    assert recorder[recorder.index("--base-dir") + 1] == "/tmp/recorder-base"
 
 
 def test_the_runner_state_root_is_outside_the_checkout(demo: dict[str, list[str]]) -> None:
@@ -239,19 +291,21 @@ def test_systemd_runner_uses_managed_state_without_changing_campaign_identity(
     assert deployed.config_hash == defaults.config_hash
 
 
+@pytest.mark.parametrize("unit", ["demo", "recorder"])
 def test_systemd_trusts_only_the_checkout_for_source_identity(
-    demo: dict[str, list[str]],
+    request: pytest.FixtureRequest, unit: str
 ) -> None:
+    directives = request.getfixturevalue(unit)
     settings = [
         setting
-        for value in demo.get("Environment", [])
+        for value in directives.get("Environment", [])
         for setting in shlex.split(value)
         if setting.startswith("GIT_CONFIG_")
     ]
     assert dict(setting.split("=", 1) for setting in settings) == {
         "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": "safe.directory",
-        "GIT_CONFIG_VALUE_0": demo["WorkingDirectory"][0],
+        "GIT_CONFIG_VALUE_0": directives["WorkingDirectory"][0],
     }
 
 

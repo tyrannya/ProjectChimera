@@ -47,6 +47,9 @@ CONTRACT ?= btc-usdt-1h-gen1
 # Under data/, which .gitignore excludes: everything recorded before a
 # committed prospective_from is engineering data and must not be committed.
 RECORDER_BASE_DIR ?= data
+# The runner and replay read the contract's resolved root. Override this for
+# an existing recorder tree supplied independently of the recorder targets.
+DEMO_RECORDER_ROOT ?= $(RECORDER_BASE_DIR)/prospective/gen3
 # Seconds the bounded acceptance run records for. The adopted PR-05
 # acceptance criterion is a 60-minute run against the real public endpoints.
 RECORDER_SECONDS ?= 3600
@@ -154,14 +157,14 @@ recorder-preflight:  ## Can this network receive every stream acceptance needs? 
 	$(PYTHON) -m tools.recorder_preflight
 
 demo-replay-parity:  ## Section 10: replay the recorded minutes and compare the logs. Args: DEMO_DAYS="YYYY-MM-DD ..."
-	$(PYTHON) -m tools.replay_parity --config $(DEMO_CONFIG) --root $(RECORDER_BASE_DIR) \
+	$(PYTHON) -m tools.replay_parity --config $(DEMO_CONFIG) --root $(DEMO_RECORDER_ROOT) \
 		--live-log $(DEMO_STATE_DIR)/decision_log --days $(DEMO_DAYS)
 
 demo-run:  ## Run the demo runner as a service until Ctrl-C (dry-run venue; no live route)
-	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(RECORDER_BASE_DIR) run
+	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(DEMO_RECORDER_ROOT) run
 
 demo-status:  ## Print the demo runner's state as JSON
-	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(RECORDER_BASE_DIR) status
+	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(DEMO_RECORDER_ROOT) status
 
 demo-report:  ## Section 11.4's daily operational report. Args: DEMO_DAY=YYYY-MM-DD
 	$(PYTHON) -m tools.demo_report --config $(DEMO_CONFIG) --day $(DEMO_DAY) \

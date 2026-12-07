@@ -60,7 +60,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from queue import Empty, Queue
 from threading import Thread
 from typing import Callable, Iterable, Sequence
@@ -116,6 +116,10 @@ class Reading:
     verdict: str
     age_s: float | None = None
     detail: str | None = None
+    # Only an initially fresh sample can be rechecked at the end of the check.
+    _heartbeat_timestamp_s: float | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
     @property
     def alive(self) -> bool:
@@ -254,6 +258,12 @@ def read_target(
         )
 
     now = now_s() if callable(now_s) else now_s
+    return _classify_heartbeat(target, stamp, now, max_age_s, future_tolerance_s)
+
+
+def _classify_heartbeat(
+    target: Target, stamp: float, now: float, max_age_s: float, future_tolerance_s: float
+) -> Reading:
     age = now - stamp
     if age < -future_tolerance_s:
         return Reading(
@@ -268,7 +278,7 @@ def read_target(
         )
     if age > max_age_s:
         return Reading(target, STALE, age_s=age, detail=f"threshold {max_age_s:.0f}s")
-    return Reading(target, ALIVE, age_s=age)
+    return Reading(target, ALIVE, age_s=age, _heartbeat_timestamp_s=stamp)
 
 
 def assess(
@@ -284,8 +294,11 @@ def assess(
     No short-circuit on the first dead target: an operator woken at 03:00 wants
     to know whether one process died or the whole host did, and that difference
     is the second reading.
+
+    With a running clock, fresh heartbeats must still pass at the end of the
+    check. Keep any earlier failure, including clock disagreement at receipt.
     """
-    return [
+    readings = [
         read_target(
             target,
             now_s,
@@ -295,6 +308,17 @@ def assess(
         )
         for target in targets
     ]
+    if len(readings) < 2 or not callable(now_s):
+        return readings
+
+    finished_at = now_s()
+    for index, reading in enumerate(readings):
+        stamp = reading._heartbeat_timestamp_s
+        if stamp is not None:
+            readings[index] = _classify_heartbeat(
+                reading.target, stamp, finished_at, max_age_s, future_tolerance_s
+            )
+    return readings
 
 
 def nonnegative_seconds(raw: str) -> float:

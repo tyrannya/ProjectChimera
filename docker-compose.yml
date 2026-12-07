@@ -147,8 +147,8 @@ services:
   # Dry-run venue only. No credential reaches this container and there is none
   # to give it: chimera/demo and chimera/carry import no network module and hold
   # no credential marker, which tests/test_demo_no_live_path.py asserts. The
-  # recorder's storage root is mounted read-only, because the runner reads the
-  # recorder's files and writes only under its own state volume.
+  # recorder's base is mounted read-only. The runner reads the contract's
+  # storage root beneath it and writes only under its own state volume.
   #
   # It cannot start yet, and that is correct rather than broken: the committed
   # conf/demo/pvc1.json carries protocol_hash=null and therefore no rules block,
@@ -174,7 +174,7 @@ services:
       - "--config"
       - "/chimera/conf/demo/pvc1.json"
       - "--root"
-      - "/var/lib/chimera/data"
+      - "/var/lib/chimera/data/prospective/gen3"
       - "run"
       - "--metrics-port"
       - "9103"

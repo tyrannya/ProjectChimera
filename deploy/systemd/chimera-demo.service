@@ -85,14 +85,15 @@ Environment=GIT_CONFIG_COUNT=1
 Environment=GIT_CONFIG_KEY_0=safe.directory
 Environment=GIT_CONFIG_VALUE_0=/opt/chimera
 
-# --root reads the recorder's data. --state-dir selects systemd's writable state.
+# --root reads the storage root resolved by the recorder's contract from its
+# --base-dir. --state-dir selects systemd's writable state.
 #
 # prometheus_client.start_http_server binds 9103 on ALL interfaces and there is
 # no bind-address argument to narrow it, so the host must firewall the port to
 # approved monitoring sources. The same is true of the recorder's 9102.
 ExecStart=/opt/chimera/.venv/bin/python -m tools.demo_run \
     --config /opt/chimera/conf/demo/pvc1.json \
-    --root /var/lib/chimera/data \
+    --root /var/lib/chimera/data/prospective/gen3 \
     --state-dir ${STATE_DIRECTORY} \
     run --metrics-port 9103
 
@@ -149,7 +150,7 @@ MemoryDenyWriteExecute=true
 # operator reads to find out what the service can touch.
 #
 # Two roots, two owners, no overlap, which is the property R1-n asks for:
-#   /var/lib/chimera/data   chimera-recorder writes, this unit only reads
+#   /var/lib/chimera/data/prospective/gen3  chimera-recorder writes, runner reads
 #   /var/lib/chimera-demo   this unit writes, the recorder cannot reach
 # Point the campaign configuration's `state_dir` at the second one.
 StateDirectory=chimera-demo

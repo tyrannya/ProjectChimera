@@ -17,6 +17,8 @@ Nothing here touches a real recorder root; every tree is built under
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -305,6 +307,80 @@ def backup_args(sources: list[Source], archive_path: Path, restore_to: Path) -> 
     ]
 
 
+def test_the_cli_verifies_a_stable_source(roots: tuple[list[Source], Path, Path]) -> None:
+    sources, archive_path, restore_to = roots
+
+    assert main([*backup_args(sources, archive_path, restore_to), "--verify-source"]) == 0
+    assert (restore_to / "state-dir/risk.json").read_bytes() == b'{"equity": "1000000"}'
+
+
+@pytest.mark.parametrize("capture_update", [False, True])
+def test_the_cli_detects_a_source_change_during_verified_capture(
+    roots: tuple[list[Source], Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    capture_update: bool,
+) -> None:
+    sources, archive_path, restore_to = roots
+    source = sources[1].path / "risk.json"
+    original = source.read_bytes()
+    updated = b'{"equity": "2000000"}'
+
+    def archive_during_update(sources: Iterable[Source], destination: Path) -> Path:
+        if capture_update:
+            # The source inventories agree, but the archive took the intermediate bytes.
+            source.write_bytes(updated)
+            try:
+                return archive(sources, destination)
+            finally:
+                source.write_bytes(original)
+
+        # The archive agrees with the first inventory, but the source then changed.
+        result = archive(sources, destination)
+        source.write_bytes(updated)
+        return result
+
+    monkeypatch.setattr("tools.backup_drill.archive", archive_during_update)
+
+    assert main([*backup_args(sources, archive_path, restore_to), "--verify-source"]) == 1
+    error = capsys.readouterr().err
+    expected = "archive differs from" if capture_update else "source files changed"
+    assert f"state-dir: {expected}" in error
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+@pytest.mark.parametrize("umask", [0o000, 0o022])
+def test_new_archive_and_scratch_stay_private_with_permissive_umask(
+    roots: tuple[list[Source], Path, Path], umask: int
+) -> None:
+    sources, archive_path, restore_to = roots
+    prior_umask = os.umask(umask)
+    try:
+        assert drill(sources, archive_path, restore_to) == []
+    finally:
+        os.umask(prior_umask)
+
+    assert stat.S_IMODE(archive_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(restore_to.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_the_cli_refuses_existing_empty_scratch_with_group_access(
+    roots: tuple[list[Source], Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    sources, archive_path, restore_to = roots
+    restore_to.mkdir()
+    restore_to.chmod(0o750)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(backup_args(sources, archive_path, restore_to))
+    assert exit_info.value.code == 2
+    assert "owner-only" in capsys.readouterr().err
+    assert stat.S_IMODE(restore_to.stat().st_mode) == 0o750
+    assert list(restore_to.iterdir()) == []
+    assert not archive_path.exists()
+
+
 def test_the_cli_refuses_a_nonempty_scratch_before_archiving(
     roots: tuple[list[Source], Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -397,7 +473,7 @@ def test_the_cli_exit_code_follows_the_comparison(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     sources, archive_path, restore_to = roots
-    restore_to.mkdir()  # An existing empty scratch directory is allowed.
+    restore_to.mkdir(mode=0o700)  # Existing private scratch is allowed.
     assert main(backup_args(sources, archive_path, restore_to)) == 0
     assert "backup drill passed" in capsys.readouterr().out
 
