@@ -1572,10 +1572,17 @@ it. What the operator does:
    complete closed minute for the runner. `Type=simple` and `After=` order the
    launches. Wait for the data before starting the runner. Confirm the
    deployed revision in the recorder heartbeat and the runner's `STARTUP`,
-   and confirm the supervised runner is advancing in `/metrics`. Record the
-   UTC start and end of the 72 h wall-clock window. Leave state writes to the
-   services throughout the run. `flatten`, `resume`, `resolve` or a manual
-   state edit invalidates this attempt.
+   and confirm the supervised runner is advancing in `/metrics`. Before
+   counting the soak, choose a future UTC minute boundary `T0` and record
+   `T0` and `T1 = T0 + 72 h`.
+   The expected minutes have open timestamps from `T0` inclusive to `T1`
+   exclusive, one every 60 seconds. Record the first and last expected opens
+   and the count of 4,320 independently of the decision log. Record a finite
+   publication and funding-settlement grace period for the UTC day boundaries
+   and the final cutoff. Grace allows an expected minute's record to arrive
+   after the cutoff, without changing the expected dates or count. Leave
+   state writes to the services throughout the run. `flatten`, `resume`,
+   `resolve` or a manual state edit invalidates this attempt.
 3. Use `systemctl restart` on the SOAK unit once. Record the UTC time and
    the old and new main PIDs. Keep the systemd journal and the runner's
    graceful `SHUTDOWN` and following `STARTUP` records.
@@ -1585,33 +1592,69 @@ it. What the operator does:
    and their cause. A kill between completed writes can leave a coherent
    state that starts without a `RECOVERY` entry. Confirm that minute processing
    resumes and include the affected interval in the parity check.
-5. At each UTC day boundary, save a detached snapshot of the decision log
-   through the day's final decision and before the next day's first decision.
-   The last decision can land just after midnight when settlement arrives.
-   Use one snapshot per verdict, with the log and recorder dates from the
-   start of the soak through that day. Include the following UTC date in
-   `--days` to cover the prior day's 23:59 minute and its midnight settlement.
-   Treat the final partial UTC day the same way, using the end of the soak as
-   its cutoff. Run `python -m tools.replay_parity` with `--profile SOAK`, the
-   SOAK configuration, the isolated recorder `--root`, `--live-log` pointing
-   to the detached snapshot, and `--json`. Keep one `<day>.json` per day
-   outside the live state directory. Each must exit 0 and report `PARITY`
-   with `"parity": true`. Run `python -m tools.demo_report --profile SOAK`
-   with the same configuration, the relevant `--day` and `--parity-dir` for
-   those verdicts. Check `chain.ok` in each report.
-6. Preserve the final service journal, recorder health evidence and state.
-   Confirm zero `SKIPPED_STALE` records across the decision log and retain
-   the recorder health evidence for the full window. Verify the stopped
-   runner's full log with `chimera.demo.decision_log.verify_log`, passing
-   `expected_last_hash` from `runner_state.json` as the expected tail. This
-   catches a truncated suffix that an unanchored chain check can accept.
-   Use the operator log and service or access audit to account for every
+5. For each UTC date touched by the soak, use the earlier of the following
+   UTC midnight and `T1` as that date's cutoff. Save a detached
+   log snapshot and the corresponding `runner_state.json` within the recorded
+   grace. Keep the log prefix through the state's `last_record_hash` and
+   verify it against that hash. Interpret `last_minute_processed` as the UTC
+   minute open in epoch milliseconds. It must reach the cutoff minus one
+   minute. Save a replay copy through the `DECISION` for that last expected
+   minute. If the checkpoint has moved farther, end the replay copy at that
+   record's `seq`, preserving earlier lines and their original filenames.
+   Keep both copies outside the live state directory.
+
+   For each checkpoint, enumerate the expected opens in `[T0, cutoff)` in
+   60-second steps. Parse every `decision_log/*.ndjson` file in the checkpoint
+   and count records by their UTC `minute` field where `kind` is `DECISION`.
+   A 23:59 decision can sit in the following date's file. Save the expected
+   range, total and unique decision counts, duplicate and missing minute lists,
+   and the checkpoint cursor. Record any `INCOMPLETE_STATE` and
+   `SKIPPED_STALE` at the same opens alongside the recorder's health evidence.
+   Require exactly one decision per expected open,
+   subject only to a specifically permitted recovery exclusion below. The
+   final expected minute at each cutoff must have its decision within the
+   recorded grace. `minutes.first` and `minutes.last` in the daily report can
+   include operational records and cannot establish decision coverage.
+
+   Run `python -m tools.replay_parity` with `--profile SOAK`, the SOAK
+   configuration, the isolated recorder `--root`, `--live-log` pointing to
+   the replay copy, and `--json`. Replay cumulatively from the start of the
+   runner log through the cutoff, keeping any initial decisions before `T0`
+   for state continuity. Include the following UTC date in `--days` at a
+   midnight cutoff to read the prior day's 23:59 minute and its settlement.
+   Keep one `<day>.json` per day outside the live state directory. Each must
+   exit 0 and report `PARITY` with `"parity": true`. Run
+   `python -m tools.demo_report --profile SOAK` with the same configuration,
+   the relevant `--day` and `--parity-dir` for those verdicts. Check `chain.ok`
+   in each report.
+
+   Allow a missing interior decision only when the acceptance criteria
+   permit that specific recovery exclusion. Keep the `RECOVERY` record
+   identifying its exact `recovery.evidence_excluded_minute` and cause, the
+   matching `explained_exclusions` entry from the replay verdict, and journal
+   evidence tying the exclusion to the planned kill. Account for each excluded
+   minute individually. A recorder stall, incomplete input, or unclassified
+   gap does not supply a recovery exclusion.
+6. After the last expected decision or the end of the final grace period,
+   stop the runner cleanly. Preserve the final service journal, recorder
+   health evidence and state. Correlate any `SKIPPED_STALE` records with
+   recorder health and require zero while it was healthy. Verify the stopped
+   runner's full log with
+   `chimera.demo.decision_log.verify_log`, passing `expected_last_hash` from
+   `runner_state.json` as the expected tail. Repeat the coverage check on
+   that anchored log against the whole `[T0, T1)` range. Its persisted
+   `last_minute_processed` must reach at least `T1` minus one minute. Use
+   the operator log and service or access audit to account for every
    intervention and confirm zero manual state edits. Check for any operator
    records in the decision log as well.
 
-A `SKIPPED_STALE` minute while the recorder was healthy, a day that does not
-reach PARITY, or a state file changed by hand all fail the acceptance; so does
-needing an operator command to keep the run alive.
+Acceptance requires both coverage and `PARITY` at every cutoff. A missing
+tail, a duplicate or unexplained missing decision, or a `SKIPPED_STALE` or
+`INCOMPLETE_STATE` minute while the recorder was healthy fails the attempt.
+Replaying the available prefix can still produce `PARITY` after a recorder
+stall. That verdict covers the observed prefix and leaves the scheduled
+coverage check failed. A manual state edit or operator command to keep the
+run alive also fails the attempt.
 
 **What CI does instead.** The `Synthetic soak (R1 72 h acceptance mirror)` job
 runs the `synthetic_soak` witness, which performs the same five clauses over 72
