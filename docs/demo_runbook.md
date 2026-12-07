@@ -1554,7 +1554,8 @@ it. What the operator does:
    minute. systemd restarts it, and the recovery shows up as a `RECOVERY`
    record whose cause names what was torn (section 5).
 5. Run the parity comparison **every day** as section 13 describes, keeping one
-   `<day>.json` verdict per day.
+   `<day>.json` verdict per day. Pass `--profile SOAK` to both
+   `tools.replay_parity` and `tools.demo_report` with the SOAK configuration.
 6. At the end, read off the four facts the acceptance asks for, from the
    evidence rather than from memory:
    * every daily verdict carries `"parity": true` and the tool exited 0;
