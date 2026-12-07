@@ -1303,21 +1303,69 @@ class DemoRunner:
         ):
             return refusal
         recorded_hash = risk.get("state_hash")
-        live = _risk_hash(self.risk)
+        proof_risk = self.risk
+        live = _risk_hash(proof_risk)
+        if live not in (before, after):
+            proof_risk = self._risk_before_funding_emergency(recorded["seq"])
+            if proof_risk is None:
+                return refusal
+            live = _risk_hash(proof_risk)
         if live == before:
             if recorded_hash != before or (
                 after != before and recorded.get("runner_now_ns") != mark["at_ns"]
             ):
                 return refusal
-            return self._complete_funding_equity_mark(equity, mark)
+            return self._complete_funding_equity_mark(equity, mark, proof_risk=proof_risk)
         if after is None or live != after or float(equity) != self.risk.state.equity:
             return refusal
         # A normal tick appends before applying the mark. A stalled booking or
         # re-evidenced record can instead quote the already-applied hash.
         return None if recorded_hash in (before, after) else refusal
 
+    def _risk_before_funding_emergency(self, funding_seq: int) -> RiskEngine | None:
+        """Undo an acknowledged persistence halt on a detached proof engine."""
+        state = self.risk.state
+        if not state.halted or not state.halt_reason.startswith("persistence_failure: "):
+            return None
+        for record in self._log_records():
+            if record["seq"] <= funding_seq or record["kind"] != RecordKind.OPERATOR.value:
+                continue
+            operator = record.get("operator")
+            if (
+                not isinstance(operator, Mapping)
+                or operator.get("command") != "resolve-emergency"
+                or operator.get("phase") != "requested"
+                or operator.get("emergency_state") != emergency.EmergencyState.TRIPPED.value
+            ):
+                continue
+            slots = operator.get("emergency_slots")
+            if (
+                not isinstance(slots, list)
+                or not slots
+                or not isinstance(slots[0], Mapping)
+                or not isinstance(slots[0].get("failure"), Mapping)
+            ):
+                continue
+            trace = emergency.EmergencyTrace(
+                emergency.EmergencyState.TRIPPED, slots=(slots[0],)
+            )
+            # The request records the operator's acknowledgement before the
+            # reserve is rearmed. The caller has already checked that the
+            # reserve needs no further attention, even if completion tore.
+            if state.halt_reason == f"persistence_failure: {trace.summary()}":
+                proof = RiskEngine(
+                    self.risk.limits,
+                    clock=no_authoritative_time,
+                    check_kill_switch_at_construction=False,
+                )
+                proof.state = RiskState.from_dict(
+                    {**self.risk.snapshot(), "halted": False, "halt_reason": ""}
+                )
+                return proof
+        return None
+
     def _complete_funding_equity_mark(
-        self, equity: Decimal, mark: Mapping[str, Any]
+        self, equity: Decimal, mark: Mapping[str, Any], *, proof_risk: RiskEngine | None = None
     ) -> str | None:
         marked_at = mark["at_ns"]
         if marked_at > self.clock.now_ns:
@@ -1325,7 +1373,7 @@ class DemoRunner:
         booked_at = _equity_mark_time(marked_at)
         expected = mark.get("after_hash")
         if expected is not None and expected != risk_state_hash(
-            self.risk.equity_mark_snapshot(float(equity), booked_at)
+            (proof_risk or self.risk).equity_mark_snapshot(float(equity), booked_at)
         ):
             return (
                 "funding_evidence_unverifiable: the ledger equity and mark time "
