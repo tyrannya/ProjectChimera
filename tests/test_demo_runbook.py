@@ -271,8 +271,26 @@ def test_the_runbook_uses_the_demo_kill_switch_path():
     text = prose(RUNBOOK.read_text(encoding="utf-8"))
     assert "state/demo/KILL_SWITCH" in text
     assert "user_data/KILL_SWITCH" in text, "the wrong path must be named as wrong"
-    assert "touch state/demo/KILL_SWITCH" in text
+    assert "touch /var/lib/chimera-demo/KILL_SWITCH" in text
+    assert "rm /var/lib/chimera-demo/KILL_SWITCH" in text
+    assert "touch state/demo/KILL_SWITCH" not in text
     assert "touch user_data/KILL_SWITCH" not in text
+
+
+def test_the_runbook_sends_operator_commands_to_the_systemd_campaign():
+    module = "tools.demo_run"
+    parser = getattr(import_module(module), PARSER_FACTORIES[module])()
+    seen = set()
+    for command in commands(RUNBOOK.read_text(encoding="utf-8")):
+        tokens = shlex.split(command)
+        if tokens[:3] != ["python", "-m", module]:
+            continue
+        args = parser.parse_args(tokens[3:])
+        if args.command in {"flatten", "resume", "resolve"}:
+            assert args.state_dir == Path("/var/lib/chimera-demo")
+            assert args.root == Path("/var/lib/chimera/data")
+            seen.add(args.command)
+    assert seen == {"flatten", "resume", "resolve"}
 
 
 def test_the_runbook_names_the_adopted_ports():

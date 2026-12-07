@@ -694,7 +694,7 @@ sudo systemctl start chimera-demo
 `status` prints `last_minute_processed` and `last_record_hash`, which is what
 the next start will continue from.
 
-**Do not delete `state/demo/runner_state.json` to "clean" a restart.** The
+**Do not delete `runner_state.json` from the state directory to "clean" a restart.** The
 runner refuses an unreadable state file rather than starting from an empty
 cursor, and starting from an empty cursor would reprocess minutes that already
 have records — two records for one minute, in an append-only log that cannot
@@ -938,7 +938,8 @@ window named below.
 ### Clearing an equity dispute
 
 ```
-python -m tools.demo_run --config conf/demo/pvc1.json --root data resolve \
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data --state-dir /var/lib/chimera-demo resolve \
     --equity --note "the ledger is the campaign's accounting; checked both files"
 ```
 
@@ -1042,10 +1043,10 @@ The daily report is computed from the decision log alone, on purpose, so the
 current contents of these files are a separate question and you have to look:
 
 ```
-python -m json.tool state/demo/spot_store.json
-python -m json.tool state/demo/perp_store.json
-python -m json.tool state/demo/carry_ledger.json
-python -m json.tool state/demo/risk.json
+python -m json.tool /var/lib/chimera-demo/spot_store.json
+python -m json.tool /var/lib/chimera-demo/perp_store.json
+python -m json.tool /var/lib/chimera-demo/carry_ledger.json
+python -m json.tool /var/lib/chimera-demo/risk.json
 ```
 
 `FuturesState.disputed` maps symbol to description in each store,
@@ -1054,7 +1055,8 @@ python -m json.tool state/demo/risk.json
 both legs' stories and can say which one is right:
 
 ```
-python -m tools.demo_run --config conf/demo/pvc1.json --root data resolve \
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data --state-dir /var/lib/chimera-demo resolve \
     --symbol "BTC/USDT:USDT" \
     --note "venue statement matched the local store at 14:07Z; ticket OPS-118"
 ```
@@ -1207,16 +1209,22 @@ persists no such halt (section 0.6).
 
 ## 7. Kill switch, flatten, resume
 
+These commands use the supplied systemd installation. Run the file and demo
+commands as `chimera-runner`. Run operator commands from the unit's checkout
+with `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=safe.directory`, and
+`GIT_CONFIG_VALUE_0=/opt/chimera` in their environment, as in the unit. For a
+direct run with the default configuration, use that run's recorder root and
+`state/demo`.
+
 ```
-touch state/demo/KILL_SWITCH
+touch /var/lib/chimera-demo/KILL_SWITCH
 ```
 
-**`state/demo/KILL_SWITCH`, not `user_data/KILL_SWITCH`.** The path in section
-11.5 of the adopted plan is `chimera/risk.py`'s default, which is the Freqtrade
-path. `tools/demo_run.py` constructs the demo's `RiskEngine` with
-`kill_switch_path = <state_dir>/KILL_SWITCH`, so the demo's switch is under the
-runner's own state directory. Mechanical correction, recorded here rather than
-left as a trap.
+The demo reads `<state_dir>/KILL_SWITCH`. That is
+`/var/lib/chimera-demo/KILL_SWITCH` under the supplied unit and
+`state/demo/KILL_SWITCH` for direct runs with the default configuration.
+The `user_data/KILL_SWITCH` path in section 11.5 of the adopted plan
+belongs to the retired Freqtrade runtime.
 
 The service halts on the switch at the next complete minute it decides, writes
 `HALT` and `SHUTDOWN`, and exits 3, which the unit does not restart. **Every
@@ -1232,15 +1240,17 @@ sudo systemctl stop chimera-demo
 If the position has to come down:
 
 ```
-python -m tools.demo_run --config conf/demo/pvc1.json --root data flatten \
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data --state-dir /var/lib/chimera-demo flatten \
     --note "kill switch pulled during the 03:10Z venue incident; removing exposure"
 ```
 
 To come back, in this order:
 
 ```
-rm state/demo/KILL_SWITCH
-python -m tools.demo_run --config conf/demo/pvc1.json --root data resume \
+rm /var/lib/chimera-demo/KILL_SWITCH
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data --state-dir /var/lib/chimera-demo resume \
     --note "venue incident closed; both stores reconciled; feed ages under 30s"
 sudo systemctl start chimera-demo
 ```
@@ -1282,7 +1292,7 @@ name the recorder's data directory and the runner's state directory
 respectively.
 
 ```
-df -h data state/demo
+df -h /var/lib/chimera/data /var/lib/chimera-demo
 ```
 
 **Never delete a normalized day or a decision-log day file to make room.** A
@@ -1451,6 +1461,11 @@ staleness, heartbeat and stall machinery, and an operator reading an age series
 across that moment needs to know it happened.
 
 ## 12. Daily reporting
+
+The reporting and replay examples below use the direct-run paths. For a
+service campaign, pass a deployment copy of the configuration whose
+`runner.state_dir` points to the unit's state directory. Replay also takes
+the service's recorder root and `decision_log` path explicitly.
 
 ```
 make demo-report DEMO_DAY=2026-09-19
