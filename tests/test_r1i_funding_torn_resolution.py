@@ -35,8 +35,9 @@ from typing import Any, Iterator
 import pytest
 
 from chimera.carry.ledger import LEDGER_SCHEMA, CarryLedger
+from chimera.demo.reports import daily_report
 from chimera.demo.risk_continuity import risk_state_hash
-from chimera.demo.runner import DemoRunner, RunnerError, RunnerState
+from chimera.demo.runner import DemoRunner, RecordKind, RunnerError, RunnerState
 from chimera.futures.executor import FuturesExecutor
 
 from demo_harness import DAY, build
@@ -235,22 +236,27 @@ def _resolve(world: World, state_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 # the checks
 # ---------------------------------------------------------------------------
-def _bookings(state_dir: Path, instant_ns: int) -> int:
-    """How many times the log books the settlement: its FUNDING record, or a
-    COMPLETED re-book of it. Exactly once, whichever path booked it."""
-    count = 0
+def _bookings(state_dir: Path, instant_ns: int) -> tuple[int, int]:
+    """How many times the log books the settlement, split by witness: the
+    FUNDING records that carry its evidence, and the COMPLETED torn re-books
+    that stand as the operator's own. The evidence record is written exactly
+    once -- by the original booking or by the recovery's re-evidence -- and a
+    torn resolution's completion stands beside it, once, never in place of
+    it."""
+    fundings = 0
+    completions = 0
     for record in records(state_dir):
         funding = record.get("funding")
         if record["kind"] == "FUNDING" and isinstance(funding, dict):
-            count += int(funding.get("settlement_instant_ns") == instant_ns)
+            fundings += int(funding.get("settlement_instant_ns") == instant_ns)
         operator = record.get("operator")
         if (
             isinstance(operator, dict)
             and operator.get("phase") == "completed"
             and operator.get("kind") == TORN
         ):
-            count += int(operator["rebook"]["instant_ns"] == instant_ns)
-    return count
+            completions += int(operator["rebook"]["instant_ns"] == instant_ns)
+    return fundings, completions
 
 
 def _operator_records_are_truthful(state_dir: Path) -> list[str]:
@@ -319,7 +325,11 @@ def _converges(
     wanted.pop("funding_streak")
     got.pop("funding_streak")
     assert got == wanted, {k: (wanted[k], got[k]) for k in wanted if wanted[k] != got[k]}
-    assert _bookings(state_dir, instant) == 1
+    # The settlement's evidence record stands exactly once, and the torn
+    # resolution's completion stands beside it exactly once: the completion
+    # is the operator's witness, the FUNDING record the evidence one, and
+    # neither may double for the other.
+    assert _bookings(state_dir, instant) == (1, 1)
     assert check_log(state_dir) == []
     assert _operator_records_are_truthful(state_dir) == []
     completions = [
@@ -330,6 +340,16 @@ def _converges(
         and r["operator"].get("kind") == TORN
     ]
     assert [c["rebook"]["aegis"] for c in completions] == [verdict]
+    # The re-evidenced record carries the settlement's own evidence -- the
+    # rate, mark, notional and flow the completion never named.
+    re_evidenced = [
+        r
+        for r in records(state_dir)
+        if r["kind"] == "FUNDING" and r["funding"].get("settlement_instant_ns") == instant
+    ]
+    assert len(re_evidenced) == 1
+    for field_name in ("rate", "mark_price", "quantity", "notional", "cash_flow"):
+        assert re_evidenced[0]["funding"][field_name] not in (None, ""), field_name
 
     # A second restart: the same interpretation, nothing new.
     before = len(records(state_dir))
@@ -337,7 +357,7 @@ def _converges(
     assert again.start() is RunnerState.READY, again.halt_reason
     assert "RECOVERY" not in [r["kind"] for r in records(state_dir)[before:]]
     assert economics(again) == result
-    assert _bookings(state_dir, instant) == 1
+    assert _bookings(state_dir, instant) == (1, 1)
     again.shutdown("converged")
 
 
@@ -347,6 +367,65 @@ CASES = [
     for origin in ("resumed", "plain")
     for when in ("after", "before")
 ]
+
+
+def test_funding_recovery_after_a_legacy_torn_resolution(worlds, tmp_path, monkeypatch):
+    world, first_ms = worlds["paid"]
+    live = tmp_path / "live"
+    first_minute = first_ms + 59 * 60_000
+    second_minute = first_ms + SETTLEMENT * 60_000
+    runner = world.runner(live)
+    runner.start()
+    runner.catch_up(now_ms=first_minute - 60_000)
+    faults = Faults()
+    with instrumented(faults), kill_at_the_note(faults, "after"), pytest.raises(Killed):
+        runner.tick(first_minute)
+    runner.log.close()
+
+    # Version 3 persisted the Aegis guard without the record evidence.
+    ledger_path = live / "carry_ledger.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["schema"] = "chimera.carry-ledger/3"
+    ledger.pop("funding_evidence")
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    _resolve(world, live)
+    first_ns = _settlement_ns(first_ms, 1)
+    second_ns = _settlement_ns(first_ms, 2)
+    assert _bookings(live, first_ns) == (0, 1)
+
+    runner = world.runner(live)
+    assert runner.start() is RunnerState.HALT
+    runner.resume(NOTE)
+    runner.catch_up(now_ms=second_minute - 60_000)
+    runner.shutdown("ready for the second settlement")
+    control_dir = copy_state(live, tmp_path / "control")
+    control = world.runner(control_dir)
+    assert control.start() is RunnerState.READY
+    control.tick(second_minute)
+
+    booking = world.runner(live)
+    assert booking.start() is RunnerState.READY
+    append = booking._append
+
+    def die_before_funding_record(kind, minute_ns, payload):
+        if kind is RecordKind.FUNDING:
+            raise Killed("second settlement persisted before append")
+        return append(kind, minute_ns, payload)
+
+    monkeypatch.setattr(booking, "_append", die_before_funding_record)
+    with pytest.raises(Killed):
+        booking.tick(second_minute)
+    booking.log.close()
+
+    recovered = world.runner(live)
+    assert recovered.start() is RunnerState.READY, recovered.halt_reason
+    recovered.catch_up(now_ms=second_minute)
+    assert _bookings(live, first_ns) == (0, 1)
+    assert _bookings(live, second_ns) == (1, 0)
+    assert economics(recovered) == economics(control)
+    assert _aegis(recovered) == _aegis(control)
+    assert daily_report(live, DAY)["funding"] == daily_report(control_dir, DAY)["funding"]
+    assert check_log(live) == []
 
 
 def _id(case: tuple[str, ...]) -> str:
@@ -448,21 +527,53 @@ def test_a_kill_inside_the_resolve_is_finished_by_running_it_again(
 # ---------------------------------------------------------------------------
 GUARD = {"instant_ns": 7_200_000_000_000, "funding_adverse_streak": 2, "funding_halt": False}
 
+#: A version 4 evidence slot, in the shape `DemoRunner._settle_funding` writes.
+SLOT = {
+    "instant_ns": 7_200_000_000_000,
+    "settlement_id": "7200000",
+    "symbol": "BTC/USDT:USDT",
+    "rate": "-0.0003",
+    "mark_price": "30128.33",
+    "quantity": "8.305",
+    "side": "SHORT",
+    "open_instant_ns": 3_600_000_000_000,
+    "booked_minute_ms": 420_000,
+    "um_minute_digest": "a" * 64,
+    "spot_minute_digest": "b" * 64,
+    "inputs_hash": f"sha256:{'c' * 64}",
+    "funding_adverse_streak": 2,
+    "funding_halt": False,
+}
+
 
 def test_the_guard_round_trips_and_older_versions_read_as_unknown(tmp_path):
-    """/3 writes and reads it. /2 keeps its correction (still read, not
-    expired) and, like /1, reads as no guard: the resolve then refuses."""
+    """/4 writes and reads both facts: the guard the torn resolve compares
+    Aegis with, and the evidence slot the record's recovery re-evidences from.
+    /3 keeps its guard -- still read, not unknown -- but, like /2 and /1,
+    reads as no evidence slot: a settlement booked under one of those whose
+    record is missing is refused rather than invented."""
     path = tmp_path / "carry_ledger.json"
     ledger = CarryLedger.open(path, capital=D("1000000"))
     ledger.note_aegis_funding_before(
         GUARD["instant_ns"], funding_adverse_streak=2, funding_halt=False
     )
+    ledger.note_funding_evidence(SLOT)
     assert ledger.begin_correction(123_000_000_000, D("0.5"))
     ledger.save()
     written = json.loads(path.read_text("utf-8"))
-    assert written["schema"] == LEDGER_SCHEMA == "chimera.carry-ledger/3"
+    assert written["schema"] == LEDGER_SCHEMA == "chimera.carry-ledger/4"
     assert written["aegis_funding_before"] == GUARD
-    assert CarryLedger.open(path, capital=D("1000000")).state.aegis_funding_before == GUARD
+    assert written["funding_evidence"] == SLOT
+    reloaded = CarryLedger.open(path, capital=D("1000000")).state
+    assert reloaded.aegis_funding_before == GUARD
+    assert reloaded.funding_evidence == SLOT
+
+    old3 = dict(written, schema="chimera.carry-ledger/3")
+    path.write_text(json.dumps(old3), encoding="utf-8")
+    state = CarryLedger.open(path, capital=D("1000000")).state
+    assert not state.disputed, state.disputed
+    assert state.aegis_funding_before == GUARD, "a version 3 guard is still its guard"
+    assert state.funding_evidence is None, "a version 3 ledger holds no evidence slot"
 
     for version in ("chimera.carry-ledger/2", "chimera.carry-ledger/1"):
         old = dict(written, schema=version)
@@ -472,8 +583,38 @@ def test_the_guard_round_trips_and_older_versions_read_as_unknown(tmp_path):
         state = CarryLedger.open(path, capital=D("1000000")).state
         assert not state.disputed, (version, state.disputed)
         assert state.aegis_funding_before is None, version
+        assert state.funding_evidence is None, version
         if version.endswith("/2"):
             assert state.correction == {"started_ns": 123_000_000_000, "target": "0.5"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "yes",
+        {**SLOT, "quantity": True},
+        {**SLOT, "rate": ""},
+        {**SLOT, "side": "flat"},
+        {**SLOT, "funding_adverse_streak": -1},
+        {**SLOT, "funding_adverse_streak": True},
+        {**SLOT, "funding_halt": "false"},
+        {**SLOT, "instant_ns": "7200"},
+        {**SLOT, "booked_minute_ms": None},
+        {k: v for k, v in SLOT.items() if k != "mark_price"},
+        {**SLOT, "extra": 1},
+    ],
+)
+def test_a_malformed_evidence_slot_is_refused_never_defaulted(tmp_path, value):
+    """The evidence slot is refused exactly as the guard is: a slot this build
+    cannot name exactly is a slot it cannot verify, and a slot it cannot
+    verify may not back a journal record."""
+    path = tmp_path / "carry_ledger.json"
+    path.write_text(
+        json.dumps({"schema": LEDGER_SCHEMA, "capital": "1000000", "funding_evidence": value}),
+        encoding="utf-8",
+    )
+    disputed = CarryLedger.open(path, capital=D("1000000")).state.disputed
+    assert (disputed or "").startswith("ledger_unreadable"), disputed
 
 
 @pytest.mark.parametrize(
