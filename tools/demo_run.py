@@ -772,7 +772,8 @@ def _report(args: argparse.Namespace) -> int:
         raise SystemExit("--config is required to locate the state directory")
     payload = json.loads(Path(args.config).read_text(encoding="utf-8"))
     config = parse_demo_config(payload, expected_profile=ConfigProfile(args.profile))
-    path = Path(config.runner_setting("state_dir")) / "decision_log" / f"{args.day}.ndjson"
+    state_dir = args.state_dir or Path(config.runner_setting("state_dir"))
+    path = state_dir / "decision_log" / f"{args.day}.ndjson"
     if not path.is_file():
         print(json.dumps({"day": args.day, "records": 0, "note": "no log for that day"}))
         return EXIT_OK

@@ -300,8 +300,30 @@ def test_the_cli_exit_code_follows_the_verdict(
     assert "STALE" in captured.err
 
 
-def test_the_cli_measures_each_heartbeat_after_its_own_response(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "recorder_offset, runner_offset, exit_code, recorder_line, runner_line",
+    [
+        (-119, 2, 1, "STALE -- heartbeat 123.0s old", "ALIVE -- heartbeat 2.0s old"),
+        (-119, -119, 1, "STALE -- heartbeat 123.0s old", "STALE -- heartbeat 123.0s old"),
+        (-116, 2, 0, "ALIVE -- heartbeat 120.0s old", "ALIVE -- heartbeat 2.0s old"),
+        (
+            32,
+            2,
+            1,
+            "CLOCK_DISAGREEMENT -- heartbeat -31.0s old",
+            "ALIVE -- heartbeat 2.0s old",
+        ),
+    ],
+    ids=["recorder-ages-out", "both-stale", "at-threshold", "early-clock-disagreement"],
+)
+def test_the_cli_rechecks_fresh_heartbeats_after_both_responses(
+    recorder_offset: int,
+    runner_offset: int,
+    exit_code: int,
+    recorder_line: str,
+    runner_line: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     current_time = NOW
 
@@ -309,20 +331,19 @@ def test_the_cli_measures_each_heartbeat_after_its_own_response(
         nonlocal current_time
         if url == RECORDER.url:
             current_time += 1
-            series = RECORDER_SERIES
-        else:
-            assert url == RUNNER.url
-            current_time += 3
-            series = RUNNER_SERIES
-        return exposition(series, str(NOW - 119))
+            return exposition(RECORDER_SERIES, str(NOW + recorder_offset))
+        assert url == RUNNER.url
+        current_time += 3
+        return exposition(RUNNER_SERIES, str(NOW + runner_offset))
 
     monkeypatch.setattr("tools.deadman_check.time", SimpleNamespace(time=lambda: current_time))
     monkeypatch.setattr("tools.deadman_check.fetch_text", fetch)
 
-    assert main(["--recorder", RECORDER.url, "--runner", RUNNER.url]) == 1
+    assert main(["--recorder", RECORDER.url, "--runner", RUNNER.url]) == exit_code
     captured = capsys.readouterr()
-    assert "recorder: ALIVE -- heartbeat 120.0s old" in captured.out
-    assert "runner: STALE -- heartbeat 123.0s old" in captured.err
+    output = captured.out + captured.err
+    assert f"recorder: {recorder_line}" in output
+    assert f"runner: {runner_line}" in output
 
 
 @pytest.mark.parametrize(

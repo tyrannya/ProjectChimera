@@ -10,9 +10,9 @@
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now chimera-recorder
 #
-# Adjust User, WorkingDirectory and the two paths in ExecStart to the host. The
-# defaults assume a checkout at /opt/chimera readable by the service users and
-# writable by neither, with a virtualenv at /opt/chimera/.venv.
+# Adjust User, WorkingDirectory, the Git trust path and the paths in ExecStart
+# to the host. The defaults assume a checkout at /opt/chimera readable by the
+# service users and writable by neither, with a virtualenv at /opt/chimera/.venv.
 #
 # R1-n SEPARATE IDENTITY. The recorder and the runner used to share one
 # `chimera` user, which meant the runner could rewrite the recorder's parquet
@@ -52,6 +52,12 @@ WorkingDirectory=/opt/chimera
 # 0027: files 0640, directories 0750. The runner reads through the group; no
 # other account on the host sees market data it has no business reading.
 UMask=0027
+
+# The recorder stamps the checkout revision on its heartbeat. Trust the
+# deployment-owned checkout only for Git commands of this service.
+Environment=GIT_CONFIG_COUNT=1
+Environment=GIT_CONFIG_KEY_0=safe.directory
+Environment=GIT_CONFIG_VALUE_0=/opt/chimera
 
 # --base-dir is the directory the contract's storage root is resolved under, so
 # the data lands in <base-dir>/prospective/gen3/. Keep it on a filesystem with
