@@ -52,13 +52,17 @@ body says which host and which reason.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import math
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from queue import Empty, Queue
+from threading import Thread
 from typing import Callable, Iterable, Sequence
 
 #: The two series this check reads, by the names :mod:`chimera.metrics` exports.
@@ -90,6 +94,9 @@ CLOCK_DISAGREEMENT = "clock_disagreement"
 #: computed as "not ALIVE" so that adding a verdict forces a decision about
 #: which side of the switch it falls on.
 NOT_ALIVE: tuple[str, ...] = (STALE, UNREACHABLE, NO_SUCH_SERIES, CLOCK_DISAGREEMENT)
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII | re.IGNORECASE)
+_ENDPOINT_ERROR = "expected an HTTP or HTTPS URL with a valid hostname and optional port"
 
 
 @dataclass(frozen=True)
@@ -125,11 +132,75 @@ class Reading:
         return " -- ".join(parts)
 
 
-def fetch_text(url: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> str:
-    """GET a metrics endpoint. Raises on anything that is not a body."""
+def _is_http_endpoint(url: str) -> bool:
+    if re.search(r"[\s\x00-\x1f\x7f\\]", url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname
+        if parts.scheme not in {"http", "https"} or not hostname or parts.port == 0:
+            return False
+        authority = parts.netloc.rsplit("@", 1)[-1]
+        if "[" in authority or "]" in authority:
+            if not re.fullmatch(r"\[[^\[\]]+\](?::[0-9]+)?", authority):
+                return False
+            ipaddress.IPv6Address(hostname)
+            return True
+    except ValueError:
+        return False
+    name = hostname.removesuffix(".")
+    return len(name) <= 253 and all(_DNS_LABEL.fullmatch(label) for label in name.split("."))
+
+
+def _parse_http_endpoint(url: str) -> str:
+    if not _is_http_endpoint(url):
+        raise argparse.ArgumentTypeError(_ENDPOINT_ERROR)
+    return url
+
+
+class _HTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # urllib also permits FTP redirects by default. Keep every request on HTTP(S).
+        if not _is_http_endpoint(newurl):
+            raise urllib.error.HTTPError(req.full_url, code, _ENDPOINT_ERROR, headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _read_metrics_body(url: str, timeout_s: float) -> str:
     request = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310
+    opener = urllib.request.build_opener(_HTTPRedirectHandler())
+    with opener.open(request, timeout=timeout_s) as response:
         return response.read().decode("utf-8", errors="replace")
+
+
+def fetch_text(url: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> str:
+    """GET an HTTP(S) metrics endpoint with a deadline for the entire response."""
+    if not _is_http_endpoint(url):
+        raise ValueError(_ENDPOINT_ERROR)
+
+    result: Queue[str | Exception] = Queue(maxsize=1)
+
+    def fetch() -> None:
+        try:
+            result.put(_read_metrics_body(url, timeout_s))
+        except Exception as exc:
+            result.put(exc)
+
+    # urllib's socket timeout bounds inactivity, including during reads, but a
+    # slow stream can keep making progress. Bound the caller's total wait and
+    # let the one-shot CLI exit even if a timed-out transport is still blocked.
+    deadline = time.monotonic() + timeout_s
+    Thread(target=fetch, daemon=True).start()
+    timeout_detail = f"metrics response exceeded the {timeout_s:g}s timeout"
+    try:
+        reply = result.get(timeout=max(0.0, deadline - time.monotonic()))
+    except Empty:
+        raise TimeoutError(timeout_detail) from None
+    if time.monotonic() > deadline:
+        raise TimeoutError(timeout_detail)
+    if isinstance(reply, Exception):
+        raise reply
+    return reply
 
 
 def parse_gauge(exposition: str, series: str) -> float | None:
@@ -158,7 +229,7 @@ def parse_gauge(exposition: str, series: str) -> float | None:
 
 def read_target(
     target: Target,
-    now_s: float,
+    now_s: float | Callable[[], float],
     *,
     fetch: Callable[[str], str],
     max_age_s: float = DEFAULT_MAX_AGE_S,
@@ -166,9 +237,8 @@ def read_target(
 ) -> Reading:
     """Ask one target and classify the answer.
 
-    ``now_s`` and ``fetch`` are injected rather than taken from the module, for
-    the same reason R1-e injects the runner's clocks: a test that cannot choose
-    the time and the response can only assert what today happens to produce.
+    A clock supplied as ``now_s`` is sampled after the response. A fixed
+    timestamp and an injected ``fetch`` let tests choose the time and response.
     """
     try:
         body = fetch(target.url)
@@ -183,7 +253,8 @@ def read_target(
             detail=f"{target.series} is not published by this endpoint",
         )
 
-    age = now_s - stamp
+    now = now_s() if callable(now_s) else now_s
+    age = now - stamp
     if age < -future_tolerance_s:
         return Reading(
             target,
@@ -202,7 +273,7 @@ def read_target(
 
 def assess(
     targets: Iterable[Target],
-    now_s: float,
+    now_s: float | Callable[[], float],
     *,
     fetch: Callable[[str], str],
     max_age_s: float = DEFAULT_MAX_AGE_S,
@@ -253,11 +324,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--recorder",
+        type=_parse_http_endpoint,
         metavar="URL",
         help="the recorder's metrics endpoint, e.g. http://host:9102/metrics",
     )
     parser.add_argument(
         "--runner",
+        type=_parse_http_endpoint,
         metavar="URL",
         help="the demo runner's metrics endpoint, e.g. http://host:9103/metrics",
     )
@@ -302,7 +375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     readings = assess(
         targets,
-        time.time(),
+        time.time,
         fetch=lambda url: fetch_text(url, timeout_s=args.timeout_seconds),
         max_age_s=args.max_age_seconds,
         future_tolerance_s=args.future_tolerance_seconds,

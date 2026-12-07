@@ -86,6 +86,7 @@ import math
 import signal
 import sys
 import time
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
@@ -148,6 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path, help="campaign configuration JSON")
     parser.add_argument("--root", type=Path, help="the recorder's storage root")
+    parser.add_argument("--state-dir", type=Path, help="override the runner state directory")
     parser.add_argument(
         "--profile",
         default=ConfigProfile.CAMPAIGN.value,
@@ -221,7 +223,11 @@ def _config(args: argparse.Namespace) -> DemoConfig:
     if args.config is None or args.root is None:
         raise SystemExit("--config and --root are required")
     payload = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    return parse_demo_config(payload, expected_profile=ConfigProfile(args.profile))
+    config = parse_demo_config(payload, expected_profile=ConfigProfile(args.profile))
+    state_dir = getattr(args, "state_dir", None)
+    if state_dir is None:
+        return config
+    return replace(config, runner={**(config.runner or {}), "state_dir": str(state_dir)})
 
 
 def _load(

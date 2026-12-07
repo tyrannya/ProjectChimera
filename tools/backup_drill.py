@@ -13,8 +13,8 @@ worst possible moment to be missing the directory that mattered, or to have been
 written while a file was half-flushed, or to extract into a path nobody can use.
 So this tool does all three steps in one invocation and fails if the third
 disagrees with the first: archive the two roots, restore them somewhere else,
-and compare every file by SHA-256. A run that exits 0 is a restore that was
-actually performed and checked, minutes ago, on this host.
+and compare the restored files with the archive by SHA-256. A run that exits 0
+is a restore that was actually performed and checked, minutes ago, on this host.
 
 WHAT IT BACKS UP. Two roots, which after R1-n belong to two different Unix
 accounts and are the only durable state the demo has:
@@ -59,17 +59,20 @@ restore target or archive destination.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import os
 import sys
 import tarfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import BinaryIO, Iterable, Sequence
 
 #: Read size for digesting. Large enough that a multi-GB recorder root does not
 #: turn into a syscall benchmark, small enough to stay off the heap.
 CHUNK = 1024 * 1024
+SCRATCH_CLAIM = ".backup-drill"
 
 
 class UnsafeDestinationError(ValueError):
@@ -88,13 +91,17 @@ class Source:
         return self.label
 
 
+def _digest_stream(handle: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    while chunk := handle.read(CHUNK):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def digest_file(path: Path) -> str:
     """SHA-256 of one file's bytes."""
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while chunk := handle.read(CHUNK):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return _digest_stream(handle)
 
 
 def digest_tree(root: Path) -> dict[str, str]:
@@ -106,8 +113,9 @@ def digest_tree(root: Path) -> dict[str, str]:
     at all -- so the honest thing is to notice them.
     """
     digests: dict[str, str] = {}
-    for current, _dirs, files in os.walk(root):
-        for name in files:
+    for current, dirs, files in os.walk(root):
+        directory_links = [name for name in dirs if (Path(current) / name).is_symlink()]
+        for name in files + directory_links:
             path = Path(current) / name
             relative = str(path.relative_to(root)).replace(os.sep, "/")
             if path.is_symlink():
@@ -150,31 +158,67 @@ def restore(source_archive: Path, target: Path) -> Path:
     return target
 
 
+def _archive_digests(source_archive: Path) -> dict[str, dict[str, str]]:
+    """Hash the archive's file bytes in chunks, indexed by root and relative path."""
+    roots: dict[str, dict[str, str]] = {}
+    with (
+        gzip.open(source_archive, "rb") as contents,
+        tarfile.open(fileobj=contents, mode="r:") as tar,
+    ):
+        for member in tar:
+            label, _, relative = member.name.partition("/")
+            files = roots.setdefault(label, {})
+            if member.isdir():
+                continue
+            if member.issym():
+                files[relative] = "symlink:" + member.linkname
+                continue
+            handle = tar.extractfile(member)
+            if handle is None:
+                raise tarfile.ReadError(f"cannot verify archive member {member.name}")
+            with handle:
+                files[relative] = _digest_stream(handle)
+        # Tar iteration ends at the tar end marker. Read through the gzip
+        # trailer as well so a missing trailer or checksum error fails the drill.
+        while contents.read(CHUNK):
+            pass
+    return roots
+
+
+def _compare_restored(
+    label: str, expected: dict[str, str], target: Path, *, origin: str
+) -> list[str]:
+    restored_root = target / label
+    if not restored_root.is_dir() or restored_root.is_symlink():
+        return [f"{label}: the restore produced no {restored_root}"]
+    restored = digest_tree(restored_root)
+    problems = [
+        f"{label}: {missing} is missing from the restore"
+        for missing in sorted(expected.keys() - restored.keys())
+    ]
+    problems.extend(
+        f"{label}: {extra} is in the restore but not {origin}"
+        for extra in sorted(restored.keys() - expected.keys())
+    )
+    for shared in sorted(expected.keys() & restored.keys()):
+        if expected[shared] != restored[shared]:
+            problems.append(
+                f"{label}: {shared} restored with a different digest "
+                f"({expected[shared][:12]} {origin}, {restored[shared][:12]} restored)"
+            )
+    return problems
+
+
 def compare(sources: Iterable[Source], target: Path) -> list[str]:
     """Every way the restored tree differs from the live one.
 
-    Empty list means the restore is byte-identical, which is the only result
-    that makes the backup a fact rather than a belief.
+    Use this comparison for a stable source tree.
     """
     problems: list[str] = []
     for source in sources:
-        live = digest_tree(source.path)
-        restored_root = target / source.arcname
-        if not restored_root.is_dir():
-            problems.append(f"{source.label}: the restore produced no {restored_root}")
-            continue
-        restored = digest_tree(restored_root)
-
-        for missing in sorted(set(live) - set(restored)):
-            problems.append(f"{source.label}: {missing} is missing from the restore")
-        for extra in sorted(set(restored) - set(live)):
-            problems.append(f"{source.label}: {extra} is in the restore but not live")
-        for shared in sorted(set(live) & set(restored)):
-            if live[shared] != restored[shared]:
-                problems.append(
-                    f"{source.label}: {shared} restored with a different digest "
-                    f"({live[shared][:12]} live, {restored[shared][:12]} restored)"
-                )
+        problems.extend(
+            _compare_restored(source.arcname, digest_tree(source.path), target, origin="live")
+        )
     return problems
 
 
@@ -234,7 +278,7 @@ def drill(sources: Sequence[Source], archive_path: Path, restore_to: Path) -> li
     restore_to.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Reserve the scratch directory before archiving so a parallel drill cannot
     # pass the same emptiness check and extract into it at the same time.
-    claim = restore_to / ".backup-drill"
+    claim = restore_to / SCRATCH_CLAIM
     try:
         claim.mkdir()
     except FileExistsError as exc:
@@ -248,8 +292,26 @@ def drill(sources: Sequence[Source], archive_path: Path, restore_to: Path) -> li
                 f"directory ({restore_to})"
             )
         archive(sources, archive_path)
+        captured = _archive_digests(archive_path)
         restore(archive_path, restore_to)
-        return compare(sources, restore_to)
+        problems = []
+        for source in sources:
+            label = source.arcname
+            if label not in captured:
+                problems.append(f"{label}: the archive is missing this source root")
+                continue
+            problems.extend(
+                _compare_restored(label, captured[label], restore_to, origin="in the archive")
+            )
+        expected_roots = {source.arcname for source in sources}
+        unexpected = (
+            {entry.name for entry in restore_to.iterdir()} - expected_roots - {SCRATCH_CLAIM}
+        )
+        problems.extend(
+            f"{name} is in the restore outside the archived source roots"
+            for name in sorted(unexpected)
+        )
+        return problems
     finally:
         claim.rmdir()
 
@@ -294,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         problems = drill(sources, args.archive, args.restore_to)
     except UnsafeDestinationError as exc:
         parser.error(str(exc))
-    except (OSError, tarfile.TarError) as exc:
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
         print(f"BACKUP DRILL FAILED: {exc}", file=sys.stderr)
         return 1
     if problems:
@@ -302,12 +364,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         for problem in problems:
             print(f"  {problem}", file=sys.stderr)
         print(
-            "The archive is not a restorable copy of these roots. Do not rely on it.",
+            "The archive did not pass restore verification. Do not rely on it.",
             file=sys.stderr,
         )
         return 1
 
-    total = sum(len(digest_tree(s.path)) for s in sources)
+    total = sum(len(files) for _, _, files in os.walk(args.restore_to))
     print(
         f"backup drill passed: {len(sources)} root(s), {total} file(s) archived to "
         f"{args.archive} and restored identical under {args.restore_to}"

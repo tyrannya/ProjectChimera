@@ -17,6 +17,14 @@ that mentions the series for a sample of it.
 
 from __future__ import annotations
 
+import urllib.error
+import urllib.request
+import urllib.response
+from email.message import Message
+from io import BytesIO
+from threading import Event, Thread
+from types import SimpleNamespace
+
 import pytest
 
 from tools.deadman_check import (
@@ -30,6 +38,7 @@ from tools.deadman_check import (
     UNREACHABLE,
     Target,
     assess,
+    fetch_text,
     main,
     parse_gauge,
     read_target,
@@ -289,6 +298,167 @@ def test_the_cli_exit_code_follows_the_verdict(
     captured = capsys.readouterr()
     assert "TRIPPED" in captured.err
     assert "STALE" in captured.err
+
+
+def test_the_cli_measures_each_heartbeat_after_its_own_response(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    current_time = NOW
+
+    def fetch(url: str, *, timeout_s: float) -> str:
+        nonlocal current_time
+        if url == RECORDER.url:
+            current_time += 1
+            series = RECORDER_SERIES
+        else:
+            assert url == RUNNER.url
+            current_time += 3
+            series = RUNNER_SERIES
+        return exposition(series, str(NOW - 119))
+
+    monkeypatch.setattr("tools.deadman_check.time", SimpleNamespace(time=lambda: current_time))
+    monkeypatch.setattr("tools.deadman_check.fetch_text", fetch)
+
+    assert main(["--recorder", RECORDER.url, "--runner", RUNNER.url]) == 1
+    captured = capsys.readouterr()
+    assert "recorder: ALIVE -- heartbeat 120.0s old" in captured.out
+    assert "runner: STALE -- heartbeat 123.0s old" in captured.err
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "file:///synthetic/metrics",
+        "ftp://example.invalid/metrics",
+        "http:///metrics",
+        "http://bad host/metrics",
+        "http://-bad-host/metrics",
+        "http://runner:99999/metrics",
+        "http://[::1]junk/metrics",
+    ],
+)
+def test_the_cli_rejects_an_invalid_endpoint_before_fetching_either_target(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unexpected_fetch(*_args, **_kwargs):
+        pytest.fail("invalid endpoints should be rejected before requesting metrics")
+
+    monkeypatch.setattr("tools.deadman_check.fetch_text", unexpected_fetch)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--recorder", RECORDER.url, "--runner", endpoint])
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert "--runner" in error
+    assert "HTTP or HTTPS" in error
+
+
+@pytest.mark.parametrize(
+    "destination, expected",
+    [
+        ("/other-metrics", "http://recorder:9102/other-metrics"),
+        ("https://[::1]:9102/metrics", "https://[::1]:9102/metrics"),
+        ("ftp://example.invalid/metrics", None),
+        ("file:///synthetic/metrics", None),
+        ("https://-bad-host/metrics", None),
+    ],
+)
+def test_the_fetcher_validates_redirects_before_the_next_request(
+    destination: str, expected: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+
+    def open_from_memory(_handler, request):
+        url = request.full_url
+        opened.append(url)
+        headers = Message()
+        if url == RECORDER.url:
+            headers["Location"] = destination
+            response = urllib.response.addinfourl(BytesIO(b""), headers, url, 302)
+        else:
+            response = urllib.response.addinfourl(BytesIO(b"metrics"), headers, url, 200)
+        response.msg = "synthetic response"
+        return response
+
+    # Keep the real redirect dispatcher while substituting every transport it can use.
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    monkeypatch.setattr(urllib.request, "getproxies", dict)
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", open_from_memory)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", open_from_memory)
+    monkeypatch.setattr(urllib.request.FTPHandler, "ftp_open", open_from_memory)
+    monkeypatch.setattr(urllib.request.FileHandler, "file_open", open_from_memory)
+
+    if expected is None:
+        with pytest.raises(urllib.error.URLError):
+            fetch_text(RECORDER.url)
+        assert opened == [RECORDER.url]
+    else:
+        assert fetch_text(RECORDER.url) == "metrics"
+        assert opened == [RECORDER.url, expected]
+
+
+def test_a_response_completing_past_the_total_timeout_is_discarded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    current_time = 0.0
+
+    class SlowResponse(BytesIO):
+        def read(self) -> bytes:
+            nonlocal current_time
+            current_time = 6.0
+            return exposition(RECORDER_SERIES, str(NOW)).encode("utf-8")
+
+    def open_from_memory(_request, *, timeout):
+        assert timeout == 5.0
+        return SlowResponse()
+
+    monkeypatch.setattr(
+        "tools.deadman_check.time",
+        SimpleNamespace(monotonic=lambda: current_time, time=lambda: NOW),
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", open_from_memory)
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_from_memory)
+    )
+
+    assert main(["--recorder", RECORDER.url, "--timeout-seconds", "5"]) == 1
+    error = capsys.readouterr().err
+    assert "recorder: UNREACHABLE" in error
+    assert "exceeded the 5s timeout" in error
+
+
+def test_a_blocked_transport_cannot_hold_up_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetching = Event()
+    release = Event()
+    finished = Event()
+    failures: list[Exception] = []
+
+    def open_from_memory(_request, *, timeout):
+        fetching.set()
+        release.wait(5)
+        return BytesIO(b"metrics")
+
+    def check() -> None:
+        try:
+            fetch_text(RECORDER.url, timeout_s=0.1)
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(urllib.request, "urlopen", open_from_memory)
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_from_memory)
+    )
+    caller = Thread(target=check, daemon=True)
+    caller.start()
+    try:
+        assert fetching.wait(2)
+        assert finished.wait(2)
+        assert len(failures) == 1
+        assert isinstance(failures[0], TimeoutError)
+    finally:
+        release.set()
+        caller.join(2)
 
 
 @pytest.mark.parametrize(

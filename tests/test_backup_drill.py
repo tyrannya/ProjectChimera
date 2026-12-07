@@ -17,6 +17,7 @@ Nothing here touches a real recorder root; every tree is built under
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,49 @@ def test_a_clean_round_trip_reports_nothing(roots: tuple[list[Source], Path, Pat
     sources, archive_path, restore_to = roots
     assert drill(sources, archive_path, restore_to) == []
     assert archive_path.is_file()
+
+
+def test_the_drill_verifies_the_archived_heartbeat_after_live_rotation(
+    roots: tuple[list[Source], Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources, archive_path, restore_to = roots
+    heartbeat = sources[0].path / "health/heartbeat.json"
+    captured = heartbeat.read_bytes()
+    updated = b'{"schema": "x", "heartbeat_ns": 2}'
+
+    def restore_after_rotation(source_archive: Path, target: Path) -> Path:
+        replacement = heartbeat.with_suffix(".tmp")
+        replacement.write_bytes(updated)
+        replacement.replace(heartbeat)
+        return restore(source_archive, target)
+
+    monkeypatch.setattr("tools.backup_drill.restore", restore_after_rotation)
+    assert drill(sources, archive_path, restore_to) == []
+    assert heartbeat.read_bytes() == updated
+    assert (restore_to / "recorder-root/health/heartbeat.json").read_bytes() == captured
+
+
+def test_the_drill_verifies_relative_directory_links(
+    roots: tuple[list[Source], Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources, archive_path, restore_to = roots
+    link = sources[0].path / "latest"
+    try:
+        link.symlink_to("normalized", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks are unavailable: {exc}")
+
+    def restore_without_link(source_archive: Path, target: Path) -> Path:
+        restore(source_archive, target)
+        extracted = target / "recorder-root/latest"
+        assert extracted.is_symlink()
+        extracted.unlink()
+        return target
+
+    monkeypatch.setattr("tools.backup_drill.restore", restore_without_link)
+    assert drill(sources, archive_path, restore_to) == [
+        "recorder-root: latest is missing from the restore"
+    ]
 
 
 def test_every_file_in_both_roots_is_in_the_archive(
@@ -326,6 +370,27 @@ def test_archive_does_not_leave_an_incomplete_output(
     assert not archive_path.exists()
 
 
+@pytest.mark.parametrize("remove_trailer_only", [False, True])
+def test_the_cli_reports_an_incomplete_archive(
+    roots: tuple[list[Source], Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remove_trailer_only: bool,
+) -> None:
+    sources, archive_path, restore_to = roots
+
+    def truncate_archive(original_sources: Iterable[Source], destination: Path) -> Path:
+        archive(original_sources, destination)
+        content = destination.read_bytes()
+        end = -8 if remove_trailer_only else len(content) // 2
+        destination.write_bytes(content[:end])
+        return destination
+
+    monkeypatch.setattr("tools.backup_drill.archive", truncate_archive)
+    assert main(backup_args(sources, archive_path, restore_to)) == 1
+    assert "BACKUP DRILL FAILED" in capsys.readouterr().err
+
+
 def test_the_cli_exit_code_follows_the_comparison(
     roots: tuple[list[Source], Path, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -336,14 +401,22 @@ def test_the_cli_exit_code_follows_the_comparison(
     assert main(backup_args(sources, archive_path, restore_to)) == 0
     assert "backup drill passed" in capsys.readouterr().out
 
-    monkeypatch.setattr(
-        "tools.backup_drill.compare",
-        lambda _sources, _target: ["state-dir: risk.json restored with a different digest"],
-    )
+    def damaged_restore(source_archive: Path, target: Path) -> Path:
+        restore(source_archive, target)
+        (target / "state-dir/risk.json").write_bytes(b'{"equity": "9000000"}')
+        (target / "recorder-root/manifest.json").unlink()
+        (target / "state-dir/extra.json").write_bytes(b"{}")
+        (target / "extra.txt").write_bytes(b"extra")
+        return target
+
+    monkeypatch.setattr("tools.backup_drill.restore", damaged_restore)
     second_archive = archive_path.with_name("second.tar.gz")
     second_restore = restore_to.with_name("second-restore")
     assert main(backup_args(sources, second_archive, second_restore)) == 1
     captured = capsys.readouterr().err
     assert "BACKUP DRILL FAILED" in captured
     assert "risk.json restored with a different digest" in captured
+    assert "manifest.json is missing from the restore" in captured
+    assert "extra.json is in the restore" in captured
+    assert "extra.txt is in the restore outside the archived source roots" in captured
     assert "Do not rely on it" in captured

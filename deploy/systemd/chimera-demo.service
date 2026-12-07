@@ -1,8 +1,8 @@
 # Supervision for the demo campaign runner (PR-12, master plan section 11).
 #
 # Reads the recorder's files, decides through the dry-run venue, and writes its
-# decision log and state under the checkout. There are no credentials here and
-# nothing to add: chimera/demo and chimera/carry construct venues in one place
+# decision log and state under the systemd-managed state directory. There are
+# no credentials here. chimera/demo and chimera/carry construct venues in one place
 # and both legs are DryRunFuturesVenue, so an EnvironmentFile carrying an
 # exchange key would be a key this unit has no use for. There is no live route.
 #
@@ -28,11 +28,8 @@
 #
 # The state root must be OUTSIDE the checkout, because the checkout is not
 # writable by either service user any more. StateDirectory below creates
-# /var/lib/chimera-demo owned by this unit's user; point the campaign
-# configuration's `state_dir` at it on the host (it defaults to the relative
-# `state/demo`, which resolves under WorkingDirectory and would need a writable
-# checkout). A path the runner cannot write fails on the first persist, which
-# is a worse place to find out than here.
+# /var/lib/chimera-demo owned by this unit's user and exposes it to ExecStart.
+# Use the same state directory for operator commands on this service.
 #
 # A LONG-RUNNING SERVICE (R1-d). `tools.demo_run run` starts the runner once and
 # then stays up: it catches up every closed minute, waits for the next minute
@@ -81,9 +78,14 @@ SupplementaryGroups=chimera-data
 WorkingDirectory=/opt/chimera
 UMask=0027
 
-# --root is the recorder's storage root, read only. The runner's own state
-# directory comes from the campaign configuration, whose default "state/demo" is
-# relative and therefore resolves under WorkingDirectory.
+# Source identity checks the deployment-owned, read-only checkout. Trust only
+# this checkout for Git commands of this service. Keep the path in sync with
+# WorkingDirectory if you customize the installation.
+Environment=GIT_CONFIG_COUNT=1
+Environment=GIT_CONFIG_KEY_0=safe.directory
+Environment=GIT_CONFIG_VALUE_0=/opt/chimera
+
+# --root reads the recorder's data. --state-dir selects systemd's writable state.
 #
 # prometheus_client.start_http_server binds 9103 on ALL interfaces and there is
 # no bind-address argument to narrow it, so the host must firewall the port to
@@ -91,6 +93,7 @@ UMask=0027
 ExecStart=/opt/chimera/.venv/bin/python -m tools.demo_run \
     --config /opt/chimera/conf/demo/pvc1.json \
     --root /var/lib/chimera/data \
+    --state-dir ${STATE_DIRECTORY} \
     run --metrics-port 9103
 
 # SIGTERM is what a clean stop looks like, and it is DEFERRED past persistence:

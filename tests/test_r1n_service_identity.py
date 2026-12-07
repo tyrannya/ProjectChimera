@@ -29,9 +29,12 @@ them; a test cannot run ``useradd``.
 from __future__ import annotations
 
 import copy
+import shlex
 from pathlib import Path
 
 import pytest
+
+from tools import demo_run
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -214,6 +217,42 @@ def test_the_runner_state_root_is_outside_the_checkout(demo: dict[str, list[str]
     paths = writable_paths(demo)
     assert paths == {"/var/lib/chimera-demo"}
     assert not any(path.startswith("/opt/chimera") for path in paths)
+
+
+def test_systemd_runner_uses_managed_state_without_changing_campaign_identity(
+    demo: dict[str, list[str]],
+) -> None:
+    argv = shlex.split(demo["ExecStart"][0])[3:]
+    assert "--state-dir" in argv
+    configured = argv.index("--config") + 1
+    argv[configured] = str(REPO / "conf/demo/pvc1.json")
+    state_dir = argv.index("--state-dir")
+    assert argv[state_dir + 1] == "${STATE_DIRECTORY}"
+    (managed_path,) = writable_paths(demo)
+    argv[state_dir + 1] = managed_path
+    parser = demo_run.build_parser()
+    deployed = demo_run._config(parser.parse_args(argv))
+
+    assert deployed.runner_setting("state_dir") == str(Path(managed_path))
+    defaults = demo_run._config(parser.parse_args(argv[:state_dir] + argv[state_dir + 2 :]))
+    assert defaults.runner_setting("state_dir") == "state/demo"
+    assert deployed.config_hash == defaults.config_hash
+
+
+def test_systemd_trusts_only_the_checkout_for_source_identity(
+    demo: dict[str, list[str]],
+) -> None:
+    settings = [
+        setting
+        for value in demo.get("Environment", [])
+        for setting in shlex.split(value)
+        if setting.startswith("GIT_CONFIG_")
+    ]
+    assert dict(setting.split("=", 1) for setting in settings) == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": demo["WorkingDirectory"][0],
+    }
 
 
 def test_systemd_creates_the_runner_state_directory_owner_only(

@@ -641,6 +641,13 @@ Supervised:
 sudo systemctl start chimera-recorder chimera-demo
 ```
 
+The demo unit passes the directory created by `StateDirectory` to
+`--state-dir`. With the supplied unit that is `/var/lib/chimera-demo`, owned
+by `chimera-runner`. Use the same state directory and recorder root when
+inspecting or operating that campaign from the CLI. The unit trusts its
+read-only deployment checkout for Git source-identity checks. If you relocate
+the checkout, update the unit's working directory and Git trust path together.
+
 Containerised:
 
 ```
@@ -675,11 +682,12 @@ fsyncs each record before it returns.
 
 ## 4. Clean restart
 
-Stop, read what the runner believes, start again:
+Stop, read what the runner believes, start again. Run the status command as
+`chimera-runner` when inspecting the state directory owned by the service:
 
 ```
 sudo systemctl stop chimera-demo
-python -m tools.demo_run --config conf/demo/pvc1.json --root data status
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json --root /var/lib/chimera/data --state-dir /var/lib/chimera-demo status
 sudo systemctl start chimera-demo
 ```
 
@@ -1588,8 +1596,8 @@ does not authorise a campaign, a promotion, or the use of real money.
 An untested backup is a belief. The failure this guards against is not "nobody
 made a copy" — it is the ordinary one where a copy exists, is made nightly, is
 monitored, and turns out at the worst possible moment to be missing the
-directory that mattered. So the drill archives, restores and **compares**, in
-one invocation, and exits non-zero if the restored tree is not byte-identical:
+directory that mattered. The drill archives both roots, restores them into
+scratch and checks the restored files against the archived bytes by SHA-256:
 
 ```
 python -m tools.backup_drill --recorder-root /var/lib/chimera/data --state-dir /var/lib/chimera-demo --archive "/backup/chimera-drill-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" --restore-to "/var/tmp/chimera-restore-drill-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -1610,12 +1618,10 @@ ledger, risk snapshot, decision log, runner state).
 
 What it does not do, so that nobody discovers it mid-incident:
 
-* **it is not a snapshot.** It walks a live tree, so a file being rewritten as
-  it passes could in principle be caught mid-write. R1-h is what makes that
-  acceptable: every parquet and manifest write is temp-file + fsync + rename, so
-  any reader sees the old file or the new one and never half of either. The
-  append-only logs can end at a partial last line, which is the honest state of
-  an append-only log;
+* the drill walks the live roots and can capture files from different instants.
+  Atomic publication gives each parquet and manifest reader either the old
+  complete file or the new complete file. An append-only log can end at a
+  partial last line;
 * **it does not stop or signal either service.** A backup that halts a campaign
   is a backup nobody runs;
 * **it does not copy anything off the host**, rotate, or encrypt. Where the
