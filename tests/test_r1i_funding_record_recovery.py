@@ -841,9 +841,12 @@ def test_funding_retries_after_a_mark_crosses_a_limit_under_an_emergency_halt(
     final.runner.log.close()
 
 
-@pytest.mark.parametrize("failure_role", ["decision_log", "runner_state"])
+@pytest.mark.parametrize(
+    ("failure_role", "interrupt_after_record"),
+    [("decision_log", False), ("decision_log", True), ("runner_state", False)],
+)
 def test_unrecorded_funding_survives_a_persistence_failure_during_recovery(
-    tmp_path, monkeypatch, failure_role
+    tmp_path, monkeypatch, failure_role, interrupt_after_record
 ):
     live = tmp_path / "live"
     booking = funding_world(live, through=DUE + 2)
@@ -895,6 +898,23 @@ def test_unrecorded_funding_survives_a_persistence_failure_during_recovery(
         assert stores(live)["carry_ledger"] == booked
         refused.runner.log.close()
         return
+
+    if interrupt_after_record:
+        interrupted = funding_world(live, through=DUE + 2, start=False)
+        append = interrupted.runner._append
+
+        def stop_after_append(kind, minute_ns, payload):
+            recorded = append(kind, minute_ns, payload)
+            if kind is RecordKind.FUNDING:
+                raise Killed
+            return recorded
+
+        monkeypatch.setattr(interrupted.runner, "_append", stop_after_append)
+        with pytest.raises(Killed):
+            interrupted.runner.start()
+        interrupted.runner.log.close()
+        assert len(funding_block(interrupted.records())) == 1
+        assert stores(live)["carry_ledger"] == booked
 
     for _ in range(2):
         final = funding_world(live, through=DUE + 2, start=False)
