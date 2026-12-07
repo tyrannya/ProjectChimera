@@ -8,18 +8,6 @@ on:
 
 # CI never talks to an exchange and never trades. There is no live-capable
 # entrypoint in any job here, and no exchange secrets are passed to any step.
-#
-# R1-n SUPPLY CHAIN. Every `uses:` below is pinned to a 40-hex commit SHA, not
-# to a tag. A tag is a movable pointer: `actions/checkout@v4` is whatever the
-# `v4` ref points at when the job starts, so a compromised or simply changed
-# action runs with this repository's token and nothing in the diff records it.
-# A SHA is the object itself. The trailing comment names the release the SHA
-# was that of when it was pinned; it is a human label and carries no authority
-# -- the SHA is the pin. tests/test_supply_chain_pins.py refuses a tag here.
-#
-# To bump one: resolve the new tag with
-#   git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag>
-# and replace both the SHA and the comment in the same commit.
 env:
   ENABLE_LIVE_TRADING: ""
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -106,9 +94,12 @@ jobs:
           cache: pip
 
       - name: Install the locked dependency set (Linux)
-        # requirements-lock.txt pins versions and archive hashes. `-e . --no-deps`
-        # installs the checkout separately. The PyTorch index provides the
-        # exact `+cpu` build in the lock.
+        # requirements-lock.txt pins the exact resolution this suite is known to
+        # pass against, so a dependency release cannot silently change what CI
+        # ran. `-e . --no-deps` then adds the checkout itself without letting pip
+        # re-resolve anything the lock already decided. The CPU torch index keeps
+        # the runner from downloading ~2GB of CUDA wheels, and publishes the
+        # `+cpu` build the lock names.
         if: runner.os == 'Linux'
         run: |
           python -m pip install --upgrade pip setuptools wheel
@@ -171,10 +162,9 @@ jobs:
         # either still fails the pull request.
         run: pytest -q --maxfail=1 -m "not replay_determinism and not synthetic_soak"
 
-      - name: End-to-end smoke (synthetic data, CPU, no network)
-        # This is the substitute for training on every commit: it walks
-        # candles -> features -> tiny training -> artifact -> service ->
-        # strategy -> risk in about a minute.
+      - name: Offline end-to-end smoke (synthetic data, CPU)
+        # Candles -> features -> validation-only training -> artifact reload
+        # -> local prediction -> risk sizing and kill switch.
         run: python -m tools.smoke
 
   replay-determinism:
@@ -365,76 +355,17 @@ jobs:
           print(f"R1 synthetic soak: 72 h, PARITY on {len(days)} days, killed minute "
                 f"{report['killed_minute']}")
 
-  config:
-    name: Config validation
-    # HISTORICAL, PR-13 (section 3.3): this job installs Freqtrade and validates
-    # the retired `conf/<exchange>.<mode>.json` profiles against Freqtrade's own
-    # schema. It is kept in full, runnable on demand, and off every automatic
-    # trigger. The job-level `if:` is the only mechanism that can do that:
-    # GitHub Actions has no per-job `on:`, triggers are declared once for the
-    # whole workflow, and every job is created for every matching event. The
-    # workflow's `on:` block is therefore deliberately unchanged, so `lint` and
-    # `test` still run on push and pull_request and this job stays reachable
-    # from the Actions "Run workflow" button.
-    #
-    # Nothing is lost from automatic coverage. tests/test_config_and_cli.py:55
-    # runs the same `validate_config_schema` over the same six profiles, and
-    # :142 asserts the live launcher exits 2 without the acknowledgement; both
-    # run in the `test` job on both OS legs. The one step that had no equivalent
-    # was `docker compose config`, which is why it moved into `lint` above
-    # rather than becoming manual with the rest of this job.
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install trading dependencies
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          pip install -e ".[trade]"
-
-      - name: Validate every config against Freqtrade's own schema
-        run: |
-          python - <<'PY'
-          import json
-          from freqtrade.configuration.config_validation import validate_config_schema
-          from tools.run_bot import load_config, resolve_placeholders
-
-          for exchange in ("binance", "bybit", "okx"):
-              for mode in ("test", "live"):
-                  config = resolve_placeholders(load_config(exchange, mode), [])
-                  # StrategyResolver copies these off the strategy at load time.
-                  config.update(
-                      runmode="dry_run", stoploss=-0.05,
-                      minimal_roi={"0": 0.03}, timeframe="1h",
-                  )
-                  validate_config_schema(config)
-                  print(f"{exchange}.{mode}: valid (dry_run={config['dry_run']})")
-          PY
-
-      - name: Assert live trading is unreachable without the acknowledgement
-        run: |
-          set +e
-          python -m tools.run_bot --exchange binance --mode live --dry-run-only-check
-          code=$?
-          set -e
-          if [ "$code" -ne 2 ]; then
-            echo "::error::A live config launched without ENABLE_LIVE_TRADING (exit $code)"
-            exit 1
-          fi
-          echo "Live trading correctly refused."
-
   docker:
     name: Docker build smoke
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # HISTORICAL, PR-13 (section 3.3): both images built here are retired -- the
-    # Freqtrade image and the inference image. `!= 'pull_request'` still made
+    # HISTORICAL, PR-13 (section 3.3): the image built here is retired -- the
+    # inference image. R1-m deleted the Freqtrade image and its build step, and
+    # the `config` job that validated the retired exchange profiles against
+    # Freqtrade's own schema: its subject and its stated fallback coverage
+    # (tests/test_config_and_cli.py) are both gone, so a manual job that can
+    # never succeed again would be capability in appearance only.
+    # `!= 'pull_request'` still made
     # this an automatic job, because it ran on every push to main; section 3.3
     # asks for the retired images to be off CI's automatic triggers, and one
     # line is the whole change. Both build steps, both cache scopes and the
@@ -448,16 +379,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Build the Freqtrade image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: Dockerfile
-          push: false
-          load: false
-          cache-from: type=gha,scope=freqtrade
-          cache-to: type=gha,mode=max,scope=freqtrade
 
       - name: Build the inference image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
