@@ -589,9 +589,10 @@ accumulates it. The completion record says so rather than inventing a number.
 exits **4**, not the halt exit 3. That covers a failed write of `risk.json`, a
 store, the carry ledger, the decision log or `runner_state.json`, and `ENOSPC`
 as much as `EIO` or `EROFS`. Before exiting, the process writes the failure into
-`state/demo/emergency_record.bin`: a fixed 4096-byte file created when the
-runner first starts, and rewritten in place so that a full disk can still take
-it. The first failure is never overwritten; the latest one sits beside it. If
+`emergency_record.bin` in the active state directory. Under the supplied unit
+that is `/var/lib/chimera-demo/emergency_record.bin`. The runner creates the
+4096-byte file at first start and rewrites it in place so that a full disk can
+still take it. The first failure is never overwritten; the latest one sits beside it. If
 even that write fails, stderr says so and the exit is still 4. The next start
 copies the trace into the log once, as `RECOVERY` `PERSISTENCE_FAILURE`, and
 halts on it before judging any state file. Free the space (section 8), then
@@ -1538,17 +1539,17 @@ zero `SKIPPED_STALE` minutes while the recorder was healthy and zero manual
 state edits**. That run is an operations task and nothing in CI can stand in for
 it. What the operator does:
 
-1. Write a `SOAK` configuration -- the profile is in the file, and
-   `parse_demo_config` demands the caller ask for the same one -- whose
-   `state_dir` is a fresh directory, and point `--root` at an engineering
-   recorder root. Never a CAMPAIGN state directory, and never the acceptance
-   recorder root.
-2. Start the service and leave it alone. "Unattended" is part of the
+1. Prepare a dedicated SOAK unit with a fresh `StateDirectory`. Its
+   `ExecStart` uses `--profile SOAK`, points `--config` at the matching
+   SOAK configuration, passes `${STATE_DIRECTORY}` as `--state-dir`, and
+   points `--root` at the engineering recorder root. For the report, set
+   `runner.state_dir` in the SOAK configuration to that same directory.
+2. Start the SOAK unit and leave it alone. "Unattended" is part of the
    acceptance: no `flatten`, no `resume`, no `resolve`, and no edit of any file
    under the state directory. If the run needs one of those, the run has found
    something, and that finding is the result.
-3. Restart it once, cleanly (`sudo systemctl restart chimera-demo`: SIGTERM and
-   a fresh process, section 4). Note the minute.
+3. Use `systemctl restart` on the SOAK unit once to send SIGTERM and start a
+   fresh process. Note the minute.
 4. Kill it once, uncleanly (`kill -9` on the service's main pid). Note the
    minute. systemd restarts it, and the recovery shows up as a `RECOVERY`
    record whose cause names what was torn (section 5).
@@ -1557,7 +1558,7 @@ it. What the operator does:
 6. At the end, read off the four facts the acceptance asks for, from the
    evidence rather than from memory:
    * every daily verdict carries `"parity": true` and the tool exited 0;
-   * `SKIPPED_STALE` appears in no `state/demo/decision_log/*.ndjson` line;
+   * `SKIPPED_STALE` appears in no `decision_log/*.ndjson` line under the SOAK state directory;
    * each day's `python -m tools.demo_report` run verifies that day's hash
      chain, which is what "no manual edit" means on disk;
    * the record kinds in the log contain the restart's and the kill's
