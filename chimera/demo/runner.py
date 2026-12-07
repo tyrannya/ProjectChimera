@@ -1310,6 +1310,20 @@ class DemoRunner:
             if proof_risk is None:
                 return refusal
             live = _risk_hash(proof_risk)
+            if after is not None and live not in (before, after):
+                # The mark can cross a limit while the persistence halt is
+                # already set. Restore only the halt fields that the same
+                # mark would have produced on the detached, unhalted engine.
+                projected = proof_risk.equity_mark_snapshot(
+                    self.risk.state.equity, _equity_mark_time(mark["at_ns"])
+                )
+                live = risk_state_hash(
+                    {
+                        **proof_risk.snapshot(),
+                        "halted": projected["halted"],
+                        "halt_reason": projected["halt_reason"],
+                    }
+                )
         if live == before:
             if recorded_hash != before or (
                 after != before and recorded.get("runner_now_ns") != mark["at_ns"]

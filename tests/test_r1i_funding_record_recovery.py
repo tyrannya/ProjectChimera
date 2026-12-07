@@ -58,7 +58,8 @@ from chimera.demo.decision_log import verify_log
 from chimera.demo.fixtures import MinuteShape
 from chimera.demo.reports import daily_report
 from chimera.demo.runner import RecordKind, RunnerState
-from tests.demo_harness import DAY, NEXT_DAY
+from chimera.persistence import PersistenceFailure
+from tests.demo_harness import DAY, NEXT_DAY, campaign_config
 from tests.test_r1g_recorder_runner_cadence import (
     DUE,
     INSTANT,
@@ -765,6 +766,79 @@ def test_funding_retry_requires_the_full_risk_mark_after_a_second_death(tmp_path
     assert not funding_block(restarted.records())
     assert risk_file.read_bytes() == unverified
     assert stores(live)["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
+
+
+@pytest.mark.parametrize("adjust_peak", [False, True])
+def test_funding_retries_after_a_mark_crosses_a_limit_under_an_emergency_halt(
+    tmp_path, monkeypatch, adjust_peak
+):
+    live = tmp_path / "live"
+    config = campaign_config(live / "state", limits={"max_drawdown_pct": 0.00052})
+
+    def paying_world():
+        harness = funding_world(live, through=DUE + 2, config=config, start=False)
+        settle_off_schedule(harness, PAY, 0)
+        return harness
+
+    booking = paying_world()
+    assert booking.runner.start() is RunnerState.READY
+    booking.runner.catch_up(now_ms=m(DUE - 1))
+    append = booking.runner._append
+
+    def fail_after_append(kind, minute_ns, payload):
+        written = append(kind, minute_ns, payload)
+        if kind is RecordKind.FUNDING:
+            raise PersistenceFailure("decision_log", "append", "ENOSPC")
+        return written
+
+    monkeypatch.setattr(booking.runner, "_append", fail_after_append)
+    with pytest.raises(PersistenceFailure) as failure:
+        booking.tick(m(DUE))
+    assert booking.runner.record_persistence_failure(failure.value, command="run")
+    booking.runner.log.close()
+
+    halted = paying_world()
+    assert halted.runner.start() is RunnerState.HALT
+    reason = halted.runner.halt_reason
+    assert reason.startswith("persistence_failure:")
+    halted.runner.resolve_emergency("checked the failed append and the booked settlement")
+    halted.runner.log.close()
+
+    retry = paying_world()
+
+    def die_before_slot_retirement():
+        assert retry.runner.position.ledger.state.funding_evidence is None
+        raise Killed
+
+    monkeypatch.setattr(retry.runner, "_save_ledger", die_before_slot_retirement)
+    with pytest.raises(Killed):
+        retry.runner.start()
+    retry.runner.log.close()
+    saved = stores(live)
+    assert saved["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
+    equity = float(saved["carry_ledger"]["last_equity"])
+    assert saved["risk"]["equity"] == equity
+    assert 1 - equity / saved["risk"]["peak_equity"] > config.limits.max_drawdown_pct
+    assert saved["risk"]["halt_reason"] == reason
+
+    if adjust_peak:
+        risk_file = retry.state_dir / "risk.json"
+        changed = saved["risk"]
+        changed["peak_equity"] += 1
+        risk_file.write_text(json.dumps(changed), encoding="utf-8")
+
+    final = paying_world()
+    assert final.runner.start() is RunnerState.HALT
+    assert len(funding_block(final.records())) == 1
+    assert verify_log(final.runner.log.log_dir).ok
+    if adjust_peak:
+        assert "funding_evidence_unverifiable" in final.runner.halt_reason
+        assert stores(live)["carry_ledger"]["funding_evidence"]["instant_ns"] == STAMP_NS
+    else:
+        assert final.runner.halt_reason == reason
+        assert final.runner.risk.state.equity == equity
+        assert stores(live)["carry_ledger"]["funding_evidence"] is None
+    final.runner.log.close()
 
 
 def test_funding_recovery_checks_the_mark_before_refreshing_the_switch(tmp_path, monkeypatch):
