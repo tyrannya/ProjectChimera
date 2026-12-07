@@ -6,8 +6,8 @@
 > runtime: the demo path is the recorder, `chimera.demo`'s runner, Aegis,
 > `chimera.carry` and the `chimera.futures` dry-run venue, and it is described
 > in [`architecture.md`](architecture.md) and [`demo_runbook.md`](demo_runbook.md).
-> The procedure below is kept because the Freqtrade path is kept — disconnected,
-> not deleted — and it is still what you would follow to run it deliberately.
+> R1-m removed the Freqtrade launcher, strategies and exchange profiles. The
+> procedure below documents the former implementation.
 
 Dry-run (paper trading) was the intended and default mode of that path.
 Freqtrade simulates fills against live market data; no order reaches an
