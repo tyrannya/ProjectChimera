@@ -393,7 +393,9 @@ disk can verify the full resulting Aegis state before writing the record.
 If the record already exists while the slot still stands, recovery checks
 the logged equity and risk transition before retiring the slot, even when
 both stored risk hashes are equal. A contradictory mark leaves the slot in
-place. No operator action is
+place. After `resolve --emergency`, startup can prove the saved mark through
+the recorded persistence halt and complete it while Aegis remains halted.
+For a funding interruption without an emergency trace, no operator action is
 required and none exists; the record carries the settlement's own evidence and
 its `runner_now_ns` is the recovery start's, which is what a restart's records
 always carry. Three halts name what the step refused, and none has a clearing
