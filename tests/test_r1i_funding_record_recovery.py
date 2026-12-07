@@ -841,6 +841,73 @@ def test_funding_retries_after_a_mark_crosses_a_limit_under_an_emergency_halt(
     final.runner.log.close()
 
 
+@pytest.mark.parametrize("failure_role", ["decision_log", "runner_state"])
+def test_unrecorded_funding_survives_a_persistence_failure_during_recovery(
+    tmp_path, monkeypatch, failure_role
+):
+    live = tmp_path / "live"
+    booking = funding_world(live, through=DUE + 2)
+    booking.runner.catch_up(now_ms=m(DUE - 1))
+    append_booking = booking.runner._append
+
+    def stop_booking(kind, minute_ns, payload):
+        if kind is RecordKind.FUNDING:
+            raise Killed
+        return append_booking(kind, minute_ns, payload)
+
+    monkeypatch.setattr(booking.runner, "_append", stop_booking)
+    with pytest.raises(Killed):
+        booking.tick(m(DUE))
+    booking.runner.log.close()
+
+    recovering = funding_world(live, through=DUE + 2, start=False)
+    append_recovery = recovering.runner._append
+
+    def fail_recovery_append(kind, minute_ns, payload):
+        if kind is RecordKind.FUNDING:
+            raise PersistenceFailure(failure_role, "append", "ENOSPC")
+        return append_recovery(kind, minute_ns, payload)
+
+    monkeypatch.setattr(recovering.runner, "_append", fail_recovery_append)
+    with pytest.raises(PersistenceFailure) as failure:
+        recovering.runner.start()
+    assert recovering.runner.record_persistence_failure(failure.value, command="run")
+    recovering.runner.log.close()
+    assert funding_block(recovering.records()) == []
+    booked = stores(live)["carry_ledger"]
+    amount = float(booked["last_equity"])
+    assert booked["funding_evidence"]["instant_ns"] == STAMP_NS
+    assert stores(live)["risk"]["equity"] == amount
+
+    halted = funding_world(live, through=DUE + 2, start=False)
+    assert halted.runner.start() is RunnerState.HALT
+    halt_reason = halted.runner.halt_reason
+    assert halt_reason.startswith("persistence_failure:")
+    halted.runner.resolve_emergency("checked the interrupted funding recovery")
+    halted.runner.log.close()
+
+    if failure_role != "decision_log":
+        refused = funding_world(live, through=DUE + 2, start=False)
+        assert refused.runner.start() is RunnerState.HALT
+        assert refused.runner.halt_reason.startswith("funding_evidence_unverifiable:")
+        assert refused.runner.risk.state.halt_reason == halt_reason
+        assert funding_block(refused.records()) == []
+        assert stores(live)["carry_ledger"] == booked
+        refused.runner.log.close()
+        return
+
+    for _ in range(2):
+        final = funding_world(live, through=DUE + 2, start=False)
+        assert final.runner.start() is RunnerState.HALT
+        assert final.runner.halt_reason == halt_reason
+        assert final.runner.risk.state.equity == amount
+        assert len(funding_block(final.records())) == 1
+        expected_ledger = {**booked, "funding_evidence": None}
+        assert stores(live)["carry_ledger"] == expected_ledger
+        assert verify_log(final.runner.log.log_dir).ok
+        final.runner.log.close()
+
+
 def test_funding_recovery_checks_the_mark_before_refreshing_the_switch(tmp_path, monkeypatch):
     live = tmp_path / "live"
     flattened_under_the_switch(live)
