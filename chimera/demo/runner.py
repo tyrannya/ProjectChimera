@@ -1237,10 +1237,18 @@ class DemoRunner:
         mark = slot.get("risk_mark")
         if mark is not None and "after_hash" in mark:
             if _risk_hash(self.risk) not in (mark["before_hash"], mark["after_hash"]):
-                return (
-                    "funding_evidence_unverifiable: current Aegis state matches "
-                    "neither side of the booked equity mark"
-                )
+                # Record recovery persists the mark before attempting FUNDING.
+                # If that append failed, the acknowledged storage HALT can be
+                # the only difference from the saved after-state.
+                proof = self._risk_before_funding_emergency(mark["at_ns"])
+                if (
+                    proof is None
+                    or self._funding_proof_hash(proof, mark) != mark["after_hash"]
+                ):
+                    return (
+                        "funding_evidence_unverifiable: current Aegis state matches "
+                        "neither side of the booked equity mark"
+                    )
         if pending_funding_equity_mark(self.risk, ledger):
             problem = self._complete_funding_equity_mark(equity, mark)
             if problem is not None:
@@ -1306,24 +1314,26 @@ class DemoRunner:
         proof_risk = self.risk
         live = _risk_hash(proof_risk)
         if live not in (before, after):
-            proof_risk = self._risk_before_funding_emergency(recorded["seq"])
+            if recorded_hash == live:
+                # Record recovery can append under the same acknowledged HALT
+                # whose detached proof established the applied equity mark.
+                proof = self._risk_before_funding_emergency(
+                    mark["at_ns"], before_seq=recorded["seq"]
+                )
+                if (
+                    after is not None
+                    and proof is not None
+                    and self._funding_proof_hash(proof, mark) == after
+                    and float(equity) == self.risk.state.equity
+                ):
+                    return None
+                return refusal
+            proof_risk = self._risk_before_funding_emergency(
+                mark["at_ns"], after_seq=recorded["seq"]
+            )
             if proof_risk is None:
                 return refusal
-            live = _risk_hash(proof_risk)
-            if after is not None and live not in (before, after):
-                # The mark can cross a limit while the persistence halt is
-                # already set. Restore only the halt fields that the same
-                # mark would have produced on the detached, unhalted engine.
-                projected = proof_risk.equity_mark_snapshot(
-                    self.risk.state.equity, _equity_mark_time(mark["at_ns"])
-                )
-                live = risk_state_hash(
-                    {
-                        **proof_risk.snapshot(),
-                        "halted": projected["halted"],
-                        "halt_reason": projected["halt_reason"],
-                    }
-                )
+            live = self._funding_proof_hash(proof_risk, mark)
         if live == before:
             if recorded_hash != before or (
                 after != before and recorded.get("runner_now_ns") != mark["at_ns"]
@@ -1336,13 +1346,37 @@ class DemoRunner:
         # re-evidenced record can instead quote the already-applied hash.
         return None if recorded_hash in (before, after) else refusal
 
-    def _risk_before_funding_emergency(self, funding_seq: int) -> RiskEngine | None:
+    def _funding_proof_hash(self, proof: RiskEngine, mark: Mapping[str, Any]) -> str:
+        live = _risk_hash(proof)
+        after = mark.get("after_hash")
+        if after is None or live in (mark["before_hash"], after):
+            return live
+        # When the mark trips a limit during a persistence HALT, reproduce
+        # just the two halt fields on the detached proof engine.
+        projected = proof.equity_mark_snapshot(
+            self.risk.state.equity, _equity_mark_time(mark["at_ns"])
+        )
+        return risk_state_hash(
+            {
+                **proof.snapshot(),
+                "halted": projected["halted"],
+                "halt_reason": projected["halt_reason"],
+            }
+        )
+
+    def _risk_before_funding_emergency(
+        self, mark_at_ns: int, *, after_seq: int | None = None, before_seq: int | None = None
+    ) -> RiskEngine | None:
         """Undo an acknowledged persistence halt on a detached proof engine."""
         state = self.risk.state
         if not state.halted or not state.halt_reason.startswith("persistence_failure: "):
             return None
         for record in self._log_records():
-            if record["seq"] <= funding_seq or record["kind"] != RecordKind.OPERATOR.value:
+            if (
+                record["kind"] != RecordKind.OPERATOR.value
+                or (after_seq is not None and record["seq"] <= after_seq)
+                or (before_seq is not None and record["seq"] >= before_seq)
+            ):
                 continue
             operator = record.get("operator")
             if (
@@ -1360,9 +1394,22 @@ class DemoRunner:
                 or not isinstance(slots[0].get("failure"), Mapping)
             ):
                 continue
-            trace = emergency.EmergencyTrace(
-                emergency.EmergencyState.TRIPPED, slots=(slots[0],)
-            )
+            failed = slots[0]
+            if after_seq is None:
+                # When recovering a missing record, the failure must have
+                # been a journal append in recovery at or after the mark time.
+                failure = failed["failure"]
+                at_ns = failed.get("runner_now_ns")
+                if (
+                    failure.get("role") != LOG_DIR_NAME
+                    or failure.get("operation") != "append"
+                    or failed.get("runner_state")
+                    not in (RunnerState.RECOVER.value, RunnerState.SELF_CHECK.value)
+                    or type(at_ns) is not int
+                    or at_ns < mark_at_ns
+                ):
+                    continue
+            trace = emergency.EmergencyTrace(emergency.EmergencyState.TRIPPED, slots=(failed,))
             # The request records the operator's acknowledgement before the
             # reserve is rearmed. The caller has already checked that the
             # reserve needs no further attention, even if completion tore.
