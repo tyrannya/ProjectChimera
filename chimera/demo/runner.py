@@ -2282,8 +2282,9 @@ class DemoRunner:
             and not str(self.position.ledger.disputed).startswith("asymmetric_close")
         )
         unfinished_reason: str | None = None
-        if perp_held and valuation_mark(state.mark) is None:
-            # The touched minute does not value the still-held perpetual leg:
+        missing_close = state.spot_close is None or state.perp_close is None
+        if missing_close or (perp_held and valuation_mark(state.mark) is None):
+            # The touched minute cannot produce a carry valuation:
             # `last_equity` stays the last mark genuinely valued, Aegis is told
             # nothing newer here (its persisted equity already agrees with
             # that mark), and `_halt` journals the legs as the stores actually
@@ -2294,19 +2295,19 @@ class DemoRunner:
             # and its `ledger_effect` carries the new equity.
             self._save_ledger()
             self.telemetry.on_position(self.position)
-            logger.warning(
-                "RECOVERED an interrupted liquidation flatten on %s only "
-                "partially: %s; the touched minute carries no usable mark",
-                iso_minute(int(touched_ms) * _MS_TO_NS),
-                outcome.detail,
-            )
-            unfinished_reason = (
-                f"liquidation_unfinished: {outcome.detail}; the touched minute "
-                "carries no usable mark, so its close does not value the "
-                "still-held perpetual leg -- the ledger keeps the last equity "
-                "genuinely valued, and the funding a later minute can value "
-                "may move it from there"
-            )
+            if perp_held or spot_held:
+                reason = "is missing a close" if missing_close else "carries no usable mark"
+                logger.warning(
+                    "RECOVERED an interrupted liquidation flatten on %s only "
+                    "partially: %s; the touched minute %s",
+                    iso_minute(int(touched_ms) * _MS_TO_NS),
+                    outcome.detail,
+                    reason,
+                )
+                unfinished_reason = (
+                    f"liquidation_unfinished: {outcome.detail}; the touched minute "
+                    f"{reason}, so the ledger keeps its last valued equity"
+                )
         elif perp_held or spot_held:
             # The touched minute prices what is left by the rules that always
             # priced it -- the spot at its close, the perpetual at its mark --
