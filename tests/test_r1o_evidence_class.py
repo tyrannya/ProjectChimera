@@ -523,8 +523,14 @@ def test_a_joined_affirmative_claim_owns_its_citation(tmp_path: Path) -> None:
         ),
         ("is not prospective evidence yet is the result", "as a result"),
         ("is not prospective evidence but in fact is the result", "as a result"),
+        ("is not prospective evidence but its result is positive", "as a result"),
+        ("is not prospective evidence but the result is positive", "as a result"),
+        ("is not prospective evidence but its result is negative", "as a result"),
+        ("is not prospective evidence but its result is not positive", "as a result"),
         ("is not prospective evidence and is not confirmatory evidence", None),
         ("is not prospective evidence and by no means is the result", None),
+        ("is not prospective evidence and its result is not reported", None),
+        ("is not prospective evidence and the result is unavailable", None),
         ("is not prospective evidence but remains an engineering log", None),
     ],
 )
@@ -541,6 +547,31 @@ def test_joined_predicates_can_reuse_one_cited_subject(
     else:
         assert len(problems) == 1, problems
         assert problem in problems[0]
+
+
+@pytest.mark.parametrize(
+    "sentence, refused",
+    [
+        ("but its result is negative", True),
+        ("but the result is positive", True),
+        ("but its result is not positive", True),
+        ("and its result is not reported", False),
+        ("and the result is unavailable", False),
+    ],
+)
+def test_joined_result_subject_is_independent_of_a_prior_negative_subject(
+    tmp_path: Path, sentence: str, refused: bool
+) -> None:
+    write_artifact(
+        tmp_path, "artifacts/x", {EVIDENCE_CLASS_KEY: ENGINEERING, BLOCK_STATUS_KEY: "INVALID"}
+    )
+    write_doc(tmp_path, f"No part of artifacts/x is prospective evidence {sentence}.")
+    problems = citation_problems(tmp_path, DOCS)
+    if refused:
+        assert len(problems) == 1, problems
+        assert "as a result" in problems[0]
+    else:
+        assert problems == []
 
 
 def test_the_sentences_the_real_documents_actually_contain_still_pass() -> None:
