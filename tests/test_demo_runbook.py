@@ -31,6 +31,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from chimera.recorder.contract import GEN3_CONTRACT_ID, load_recorder_contract
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNBOOK = ROOT / "docs" / "demo_runbook.md"
 MAKEFILE = ROOT / "Makefile"
@@ -46,6 +48,8 @@ PARSER_FACTORIES: dict[str, str] = {
     "tools.demo_report": "build_parser",
     "tools.replay_parity": "build_parser",
     "tools.freeze_evidence": "build_argparser",
+    "tools.deadman_check": "build_parser",
+    "tools.backup_drill": "build_parser",
 }
 
 #: `python -m` targets that are not repository tools. `json.tool` is the
@@ -58,7 +62,12 @@ STDLIB_MODULES: frozenset[str] = frozenset({"json.tool"})
 #: repository's, so there is no parser here to check them against. A command
 #: starting with anything else is either a tool invocation, which is checked, or
 #: a mistake.
-SHELL_VERBS: frozenset[str] = frozenset({"sudo", "docker", "touch", "rm", "mkdir", "df"})
+#: R1-n adds two: the runbook's chrony requirement is verified with the clock
+#: commands the operating system provides, and there is no parser here to check
+#: them against for the same reason `df` has none.
+SHELL_VERBS: frozenset[str] = frozenset(
+    {"sudo", "docker", "touch", "rm", "mkdir", "df", "timedatectl", "chronyc"}
+)
 
 #: The only thing `sudo` is allowed to run. A runbook that told an operator to
 #: `sudo rm` something would be a runbook that had stopped being reviewed.
@@ -79,6 +88,8 @@ EXPECTED_TOOLS: frozenset[str] = frozenset(
         "tools.demo_report",
         "tools.replay_parity",
         "tools.freeze_evidence",
+        "tools.deadman_check",
+        "tools.backup_drill",
         "json.tool",
     }
 )
@@ -262,8 +273,29 @@ def test_the_runbook_uses_the_demo_kill_switch_path():
     text = prose(RUNBOOK.read_text(encoding="utf-8"))
     assert "state/demo/KILL_SWITCH" in text
     assert "user_data/KILL_SWITCH" in text, "the wrong path must be named as wrong"
-    assert "touch state/demo/KILL_SWITCH" in text
+    assert "touch /var/lib/chimera-demo/KILL_SWITCH" in text
+    assert "rm /var/lib/chimera-demo/KILL_SWITCH" in text
+    assert "touch state/demo/KILL_SWITCH" not in text
     assert "touch user_data/KILL_SWITCH" not in text
+
+
+def test_the_runbook_sends_operator_commands_to_the_systemd_campaign():
+    module = "tools.demo_run"
+    parser = getattr(import_module(module), PARSER_FACTORIES[module])()
+    recorder_root = load_recorder_contract(GEN3_CONTRACT_ID).storage_root(
+        "/var/lib/chimera/data"
+    )
+    seen = set()
+    for command in commands(RUNBOOK.read_text(encoding="utf-8")):
+        tokens = shlex.split(command)
+        if tokens[:3] != ["python", "-m", module]:
+            continue
+        args = parser.parse_args(tokens[3:])
+        if args.command in {"flatten", "resume", "resolve"}:
+            assert args.state_dir == Path("/var/lib/chimera-demo")
+            assert args.root == recorder_root
+            seen.add(args.command)
+    assert seen == {"flatten", "resume", "resolve"}
 
 
 def test_the_runbook_names_the_adopted_ports():

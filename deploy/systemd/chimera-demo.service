@@ -1,8 +1,8 @@
 # Supervision for the demo campaign runner (PR-12, master plan section 11).
 #
 # Reads the recorder's files, decides through the dry-run venue, and writes its
-# decision log and state under the checkout. There are no credentials here and
-# nothing to add: chimera/demo and chimera/carry construct venues in one place
+# decision log and state under the systemd-managed state directory. There are
+# no credentials here. chimera/demo and chimera/carry construct venues in one place
 # and both legs are DryRunFuturesVenue, so an EnvironmentFile carrying an
 # exchange key would be a key this unit has no use for. There is no live route.
 #
@@ -12,9 +12,24 @@
 #   sudo systemctl enable --now chimera-demo
 #
 # Adjust User, WorkingDirectory and the paths in ExecStart to the host. The
-# defaults assume a checkout at /opt/chimera owned by a `chimera` service user
-# with a virtualenv at /opt/chimera/.venv, and a recorder writing to
-# /var/lib/chimera/data as deploy/systemd/chimera-recorder.service does.
+# defaults assume a checkout at /opt/chimera readable by the service users and
+# writable by neither, with a virtualenv at /opt/chimera/.venv, and a recorder
+# writing to /var/lib/chimera/data as deploy/systemd/chimera-recorder.service
+# does.
+#
+# R1-n SEPARATE IDENTITY. This unit runs as `chimera-runner`, not as the
+# `chimera` user the recorder used to share with it. The runner writes its own
+# state root and nothing else: it reads the recorder's data through the
+# supplementary group `chimera-data` and cannot write a byte of it, which is
+# the correct posture for a process whose input is evidence. The recorder,
+# symmetrically, is not in the runner's group and cannot touch the ledger or
+# the decision log. See the header of chimera-recorder.service for the four
+# host commands that create the two accounts.
+#
+# The state root must be OUTSIDE the checkout, because the checkout is not
+# writable by either service user any more. StateDirectory below creates
+# /var/lib/chimera-demo owned by this unit's user and exposes it to ExecStart.
+# Use the same state directory for operator commands on this service.
 #
 # A LONG-RUNNING SERVICE (R1-d). `tools.demo_run run` starts the runner once and
 # then stays up: it catches up every closed minute, waits for the next minute
@@ -55,20 +70,31 @@ Wants=network-online.target chimera-recorder.service
 
 [Service]
 Type=simple
-User=chimera
-Group=chimera
+User=chimera-runner
+Group=chimera-runner
+# Read access to the recorder's output, and only read: the data directory is
+# group chimera-data, and ProtectSystem=strict keeps it read-only here anyway.
+SupplementaryGroups=chimera-data
 WorkingDirectory=/opt/chimera
+UMask=0027
 
-# --root is the recorder's storage root, read only. The runner's own state
-# directory comes from the campaign configuration, whose default "state/demo" is
-# relative and therefore resolves under WorkingDirectory.
+# Source identity checks the deployment-owned, read-only checkout. Trust only
+# this checkout for Git commands of this service. Keep the path in sync with
+# WorkingDirectory if you customize the installation.
+Environment=GIT_CONFIG_COUNT=1
+Environment=GIT_CONFIG_KEY_0=safe.directory
+Environment=GIT_CONFIG_VALUE_0=/opt/chimera
+
+# --root reads the storage root resolved by the recorder's contract from its
+# --base-dir. --state-dir selects systemd's writable state.
 #
 # prometheus_client.start_http_server binds 9103 on ALL interfaces and there is
 # no bind-address argument to narrow it, so the host must firewall the port to
-# the Prometheus host. The same is true of the recorder's 9102.
+# approved monitoring sources. The same is true of the recorder's 9102.
 ExecStart=/opt/chimera/.venv/bin/python -m tools.demo_run \
     --config /opt/chimera/conf/demo/pvc1.json \
-    --root /var/lib/chimera/data \
+    --root /var/lib/chimera/data/prospective/gen3 \
+    --state-dir ${STATE_DIRECTORY} \
     run --metrics-port 9103
 
 # SIGTERM is what a clean stop looks like, and it is DEFERRED past persistence:
@@ -113,19 +139,22 @@ RestrictSUIDSGID=true
 RestrictNamespaces=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
-# Prefixed with `-`: a path that does not exist yet is skipped rather than
-# failing the mount namespace. Without it the unit dies 226/NAMESPACE on a
-# fresh checkout, because the state directory is created by the first run
-# and ProtectSystem=strict forbids the runner from creating it.
-ReadWritePaths=-/opt/chimera/state
-# StateDirectory is what actually CREATES it. `ReadWritePaths=-` tolerates the
-# directory being absent, which stops the unit dying 226/NAMESPACE on a fresh
-# host, but tolerating an absent directory is not the same as having one: the
-# runner would then fail on its first write instead, which is a worse place to
-# discover it. systemd creates /var/lib/chimera-demo before the process starts,
-# owned by User=, and the ExecStart paths above may point at it or at the
-# operator's own /opt/chimera/state once they have created that themselves.
+# ONE writable path, and it is not in the checkout (R1-n). StateDirectory is
+# what creates it: systemd makes /var/lib/chimera-demo before the process
+# starts, owned by User= and mode 0700, and adds it to the writable set --
+# so there is no `ReadWritePaths=-/opt/chimera/state` any more and no
+# 226/NAMESPACE on a fresh host. The in-checkout state root is gone on
+# purpose: with the recorder and the runner on separate accounts the checkout
+# is writable by neither, so a `ReadWritePaths` entry pointing into it would
+# have named a path this user cannot write -- misleading in the one file an
+# operator reads to find out what the service can touch.
+#
+# Two roots, two owners, no overlap, which is the property R1-n asks for:
+#   /var/lib/chimera/data/prospective/gen3  chimera-recorder writes, runner reads
+#   /var/lib/chimera-demo   this unit writes, the recorder cannot reach
+# Point the campaign configuration's `state_dir` at the second one.
 StateDirectory=chimera-demo
+StateDirectoryMode=0700
 
 StandardOutput=journal
 StandardError=journal
