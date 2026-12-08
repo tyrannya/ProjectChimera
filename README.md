@@ -3,8 +3,7 @@
 A research and **dry-run** platform for machine-learning crypto trading. Its
 runtime is the **demo path**: a prospective recorder of public market data, a
 deterministic runner over the minutes that recorder captured, and a dry-run
-futures venue. [Freqtrade](https://www.freqtrade.io/) was the execution engine
-and is now disconnected — kept and tested, on no runtime path.
+futures venue. R1-m removed the former Freqtrade execution path.
 
 It exists to make one chain reproducible and safe to run end to end:
 
@@ -21,7 +20,7 @@ public market data → append-only raw events → one normalized row per minute
 > exercising the pipeline, not for measuring it. Trading cryptocurrency risks
 > the loss of your capital.
 
-**LIVE TRADING: DISABLED BY DEFAULT.** See [Live trading protection](#live-trading-protection).
+**EXECUTION IS DRY-RUN ONLY.** See [Live trading protection](#live-trading-protection).
 
 > **Where the project is going, as of 2026-09-14.** The owner has adopted, as
 > corrected, the independent audit's R0–R18 master roadmap:
@@ -102,40 +101,28 @@ runs offline from committed data and places no orders.
 
 ### Historical — disconnected from the demo path
 
-Disconnected at stage S3 by section 3.3 of the adopted plan: **kept, tested and
-reachable in the history, on no runtime path.** Their module docstrings say so,
-the `freqtrade` and `nn_infer` compose services sit behind the `legacy` profile,
-their Prometheus scrape jobs and rule file are unloaded (`conf/alerts.yml` stays
-on disk and stays tested), the Freqtrade schema and image jobs run only on
-demand, and `tests/test_retired_runtime_disconnected.py` walks the import
-closure of `chimera.demo`, `chimera.carry` and every active CLI and asserts it
-reaches none of them. **Nothing here was deleted**, and this section is what
-stops that from being invisible: deletion, if it happens at all, is a later
-reviewable change after the soak stage.
+Stage S3 disconnected the legacy components from the demo. R1-m removed
+Freqtrade, its strategies, launcher, exchange configs, image and dependency.
+The remaining `nn_infer` Compose service uses the `legacy` profile and its image
+build runs on demand. The old Prometheus rules in `conf/alerts.yml` are inactive.
+`tests/test_retired_runtime_disconnected.py` checks the demo and carry import
+paths and the default Compose stack.
 
-| Component | State | Why it is kept rather than deleted |
+| Component | State | Role |
 | --- | --- | --- |
-| Freqtrade execution engine, `tools.run_bot`, `conf/<exchange>.<mode>.json` | Disconnected | The only live-capable code in the repository, and it stays double-gated. It executed no committed artifact: `artifacts/paper_smoke` and `artifacts/futures_dry_run_v1` were produced by `chimera.futures` directly |
-| `NNPredictorStrategy`, `SwingSpot` (`strategies/`) | Disconnected | Freqtrade strategies. `tests/test_strategies.py` still loads all four through Freqtrade's own resolver, which is why nothing in `strategies/` may be renamed or moved |
-| `ScalpFutures` | Disconnected, and unarmed before that | Needs an order-book feed this repository does not have, and depth is not available historically. Emits no entries |
-| `ArbMM` | Disconnected, and unarmed before that | Freqtrade cannot execute a two-leg spread trade, and the second leg's data is absent. Emits no entries. The two-leg position that does work is `chimera.carry` |
-| Inference service (`nn.infer_service`) | Disconnected | FastAPI, schema-validated, `/livez` + `/readyz`. `make smoke` still exercises it end to end, so it is still covered on every push |
-| Model registry (`nn.registry`) | Disconnected from the runtime, **not** from research | Still the artifact store `nn.train` writes through and the promotion gate it clears. Only its serving side is retired |
+| Inference service (`nn.infer_service`) | Historical | FastAPI with `/livez`, `/readyz` and `/predict`. Its HTTP tests run in CI |
+| Model registry (`nn.registry`) | Active in research | Artifact storage and promotion gates for `nn.train`. The demo never loads a model |
 | Inference client (`chimera.inference_client`) | Disconnected | The HTTP client the Freqtrade strategy used. Fail-closed by construction |
 | Trading-mode controller (`chimera.modes`) | Disconnected, and selected nothing before that | SCALPING / DAY_TRADING / SWING / FLAT as states. Every mode is `NOT_ELIGIBLE` under the committed evidence, so it decided `FLAT` on every bar |
 | Cross-timeframe consensus (`chimera.consensus`) | Disconnected | One pure function and one frozen rule. `tests/test_p7_consensus.py` runs P7's whole preregistered property battery through `decide` itself, and `tests/test_p7_evidence.py` checks that the frozen artifact still names that function as the rule that decided it. Deleting it would delete the thing the evidence was produced by |
 | Paper chain (`tools.paper_run`) | Historical, dry-run replay only | Runs specialists → consensus → mode → Aegis → Hermes into the dry-run venue. A smoke, not sustained paper validation, and its report says so in fields |
 
-Disconnected from the runtime is not disconnected from the record.
 `tests/test_p7_consensus.py`, `tests/test_trading_modes.py` and
 `tests/test_p8_preregistration.py` import `chimera.consensus` and
-`chimera.modes` to check frozen evidence and a committed preregistration, and
-they must keep passing; `tests/test_strategies.py`, `tests/test_config_and_cli.py`
-and `tests/test_risk_regressions.py` still import Freqtrade itself, which is why
-the `trade` extra is kept and why Freqtrade is still installed in CI.
+`chimera.modes` to check frozen evidence and a committed preregistration.
 [`docs/engineering-audit.md`](docs/engineering-audit.md) records what was broken
-before the rebuild; [`docs/architecture.md`](docs/architecture.md) draws the two
-paths side by side.
+before the rebuild. [`docs/architecture.md`](docs/architecture.md) shows the
+current data flow.
 
 ---
 
@@ -160,7 +147,6 @@ onto the containers:
 | --- | --- | --- |
 | `.[demo]` | The demo path | nothing beyond the core: it reads files |
 | `.[recorder]` | The recorder's live collection layer | websockets |
-| `.[trade]` | **Historical.** The retired Freqtrade container | freqtrade |
 | `.[ml]` | Inference and training | torch, fastapi, uvicorn, ccxt |
 | `.[tracking]` | Optional | mlflow |
 | `.[tune]` | Optional | ray[tune] |
@@ -184,11 +170,10 @@ make check          # compileall + pytest + pre-commit + docker compose config
 make smoke
 ```
 
-This walks synthetic candles → features → a one-epoch model → artifact → the
-inference service → a decision → a risk decision, in under a minute on CPU. It
-proves the **research pipeline's** plumbing, not profitability, and it is the
-one place the disconnected inference service is still exercised end to end. The
-demo path has its own offline exercise, `make demo-replay-parity`, described in
+This checks the research pipeline on CPU in under a minute. It builds features
+from synthetic candles, trains for one epoch in validation-only mode, reloads
+the artifact for local prediction, and checks risk sizing and the kill switch.
+The demo has its own offline exercise, `make demo-replay-parity`, described in
 [step 8](#8-run-the-demo-path).
 
 ---
@@ -627,19 +612,10 @@ Malformed bodies get `422`, a feature matrix of the wrong shape gets `400` with
 the expected shape and feature order in the message, and an inference failure
 gets `500` — never a fabricated score.
 
-### 6. Dry-run trading with Freqtrade (historical — disconnected)
+### 6. Former Freqtrade dry-run (historical)
 
-> **Historical.** Disconnected from the demo path at stage S3. Kept and tested;
-> not started by the default compose stack and not built by any automatically
-> triggered CI job. The runtime is [step 8](#8-run-the-demo-path).
-
-```bash
-make dry-run EXCHANGE=binance STRATEGY=NNPredictorStrategy
-```
-
-This merges `conf/base.json` with `conf/binance.test.json`, resolves `${VAR}`
-placeholders from the environment, runs the safety gate, and starts Freqtrade.
-No orders reach the exchange.
+R1-m removed the Freqtrade dry-run command. For dry-run execution, see
+[step 8](#8-run-the-demo-path).
 
 ### 7. Metrics
 
@@ -650,9 +626,9 @@ make docker-up
 - Grafana — <http://localhost:3001> (admin/admin, change it)
 - Prometheus — <http://localhost:9090>
 
-The inference service's `/metrics` endpoint is on the `legacy` profile with the
-service itself, so `docker compose up` no longer starts it and Prometheus no
-longer scrapes it. `docker compose --profile legacy up` brings both back.
+The default Prometheus configuration scrapes the recorder and demo runner.
+`docker compose --profile legacy up` also starts the historical inference
+service and exposes its `/metrics` endpoint.
 
 Two dashboards are provisioned: **Chimera / Trading** (equity, PnL, drawdown,
 exposure, open positions, rejected entries, kill-switch state) and **Chimera / ML
@@ -662,10 +638,8 @@ panel and alert rule queries a metric this code actually exports.
 
 ### 8. Run the demo path
 
-This is the runtime. Steps 1 to 6 are the research pipeline and the two retired
-services, and nothing in this step reaches either of them:
-`tests/test_retired_runtime_disconnected.py` walks the import closure of the two
-CLIs below and asserts it.
+This is the runtime. `tests/test_retired_runtime_disconnected.py` checks that the
+demo's imports stay independent of the historical inference components.
 
 ```bash
 make recorder-run                 # record public market data (engineering data)
@@ -695,46 +669,10 @@ no prospective evidence exists.
 
 ## Live trading protection
 
-ProjectChimera is dry-run only unless **two independent things** are true:
-
-1. `ENABLE_LIVE_TRADING` is set to exactly `I_UNDERSTAND_THE_RISK`; **and**
-2. the launcher is asked for live mode (`--mode live`, which selects
-   `conf/<exchange>.live.json`).
-
-Neither alone is enough. In particular:
-
-- **Having exchange API keys does not enable live trading.**
-- Asking for `--mode live` without the environment variable aborts the launch
-  with exit code 2, before any config is written.
-- Setting the environment variable without asking for live mode still runs dry-run.
-- A config with no `dry_run` key at all is treated as dry-run — it fails closed.
-
-**No committed config file is independently live-capable.** Every file in
-`conf/` — including the `.live.json` profiles — keeps `dry_run: true`. The live
-profiles mark themselves with `"chimera_live_intent": true`, and
-`tools/run_bot.py` is the only thing that ever sets `dry_run: false`, writing it
-to a private generated config after the gate passes. Cloning this repository and
-pointing Freqtrade straight at any committed config cannot place a real order,
-so the safety system does not depend on the user entering through the launcher.
-A test asserts this over every file in `conf/`.
-
-The gate lives in `chimera/safety.py` and is enforced by `tools/run_bot.py`
-before Freqtrade starts. `tests/test_safety.py` and `tests/test_config_and_cli.py`
-cover every path. CI never sets the variable and has no live-capable job.
-
-**Two different claims live here, and collapsing them would be wrong.** The
-section above is about the **legacy Freqtrade spot pathway**, which *is*
-live-capable in principle, is deliberately double-gated, and is now disconnected
-from the runtime as well — kept, and not reachable from it. The
-**`chimera.futures` chain** is a separate statement: it has **no authenticated
-live order route at all** — no credentialed endpoint, no signing path, nothing
-that reaches a venue — and `tests/test_futures_no_live_path.py` asserts it stays
-unreachable. So "the futures chain cannot trade live" is true, and "no
-live-capable code exists in this repository" is **not**. Nothing in the current
-research evidence authorises enabling either path.
-
-If you do enable live trading, you are choosing to risk real money, and the
-risk limits in `conf/base.json` are defaults you should review rather than trust.
+ProjectChimera simulates execution through the `chimera.futures` dry-run venue.
+The recorder uses public market-data endpoints. R1-m removed the former live
+launcher and its exchange profiles, so setting `ENABLE_LIVE_TRADING` cannot
+enable order placement. The futures and retirement tests check these boundaries.
 
 ---
 
@@ -746,7 +684,7 @@ risk limits in `conf/base.json` are defaults you should review rather than trust
 | [docs/ml_pipeline.md](docs/ml_pipeline.md) | Features, the target, splits, metrics, promotion |
 | [docs/risk_manager.md](docs/risk_manager.md) | Limits, sizing arithmetic, the kill switch |
 | [docs/replay_parity.md](docs/replay_parity.md) | What a replay must reproduce field by field, and what a divergence means |
-| [docs/dry_run.md](docs/dry_run.md) | **Historical.** Running the disconnected Freqtrade dry-run, and what it verified |
+| [docs/dry_run.md](docs/dry_run.md) | **Historical.** The former Freqtrade dry-run and what it verified |
 | [docs/engineering-audit.md](docs/engineering-audit.md) | What was broken before this rebuild |
 | [docs/smc_v1.md](docs/smc_v1.md) | The causal market-structure information set: 39 exact definitions |
 | [docs/chart_structure_v1.md](docs/chart_structure_v1.md) | The causal classical-pattern information set: 30 exact definitions |
@@ -787,12 +725,11 @@ chimera/carry/ The two-leg carry position: accounting, ledger, hedge, factory.
 chimera/futures/  Dry-run USD-M perpetual execution: positions, order state
                machine, venue constraints, fees and funding, reconciliation.
 nn/            Data pipeline, model, training, evaluation, walk-forward.
-               HISTORICAL: artifact registry, inference service.
-strategies/    HISTORICAL: Freqtrade strategies and the risk-aware base class.
+               Artifact registry. HISTORICAL: inference service.
 tools/         CLI entrypoints: recorder, demo_run, replay_parity, backfill,
-               build_features, smoke. HISTORICAL: run_bot.
+               build_features, smoke.
 conf/          conf/demo/ the campaign config; Prometheus, Alertmanager, alert
-               rules. HISTORICAL: the Freqtrade profiles.
+               rules.
 grafana/       Datasource and dashboard provisioning.
 tests/         The test suite.
 docs/          Architecture, ML pipeline, risk, dry-run, audit.
