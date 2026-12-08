@@ -1115,9 +1115,14 @@ def test_no_dependency_declaration_names_freqtrade():
     table, so a `dependencies` entry, a new extra, a build requirement or a tool
     section that pins it are all caught by the same rule.
     """
+    offending = _freqtrade_dependency_declarations(REPO)
+    assert offending == [], f"Freqtrade is declared again: {offending}"
+
+
+def _freqtrade_dependency_declarations(root: Path) -> list[str]:
     offending = []
     for name in DEPENDENCY_FILES:
-        path = REPO / name
+        path = root / name
         if not path.is_file():
             continue  # requirements.txt was the deleted image's own install file
         offending += [
@@ -1126,28 +1131,23 @@ def test_no_dependency_declaration_names_freqtrade():
             if "freqtrade" in line.lower() and not line.lstrip().startswith("#")
         ]
 
-    assert offending == [], f"Freqtrade is declared again: {offending}"
+    return offending
 
 
-def test_the_dependency_guard_catches_a_reinstated_extra(tmp_path):
-    """The negative control, on a synthetic file: a guard that cannot fail
-    proves nothing, and this one was written because its subject slipped past
-    every guard that already existed."""
-    planted = tmp_path / "pyproject.toml"
-    planted.write_text(
-        "[project.optional-dependencies]\n"
-        "# freqtrade used to live here -- a comment must NOT trip the guard\n"
-        'trade = ["freqtrade>=2024.1"]\n',
-        encoding="utf-8",
-    )
+@pytest.mark.parametrize(
+    ("name", "declaration"),
+    [
+        ("pyproject.toml", 'trade = ["freqtrade>=2024.1"]'),
+        ("requirements-lock.txt", "FreqTrade==2026.8"),
+    ],
+)
+def test_the_dependency_guard_catches_a_reinstated_dependency(tmp_path, name, declaration):
+    planted = tmp_path / name
+    planted.write_text("# freqtrade is retired\n", encoding="utf-8")
+    assert _freqtrade_dependency_declarations(tmp_path) == []
 
-    offending = [
-        line.strip()
-        for line in planted.read_text(encoding="utf-8").splitlines()
-        if "freqtrade" in line and not line.lstrip().startswith("#")
-    ]
-
-    assert offending == ['trade = ["freqtrade>=2024.1"]'], offending
+    planted.write_text("# freqtrade is retired\n" + declaration + "\n", encoding="utf-8")
+    assert _freqtrade_dependency_declarations(tmp_path) == [f"{name}: {declaration}"]
 
 
 def test_no_python_file_imports_freqtrade():
