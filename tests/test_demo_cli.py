@@ -393,6 +393,27 @@ def test_report_counts_a_days_records(tmp_path, capsys):
     assert payload["kinds"]["DECISION"] == 3
 
 
+def test_report_reads_the_state_dir_override_without_a_recorder_root(tmp_path, capsys):
+    payload = json.loads(
+        (Path(__file__).parents[1] / "conf/demo/pvc1.json").read_text("utf-8")
+    )
+    payload["runner"] = {"state_dir": str(tmp_path / "configured-state")}
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
+    state_dir = tmp_path / "service-state"
+    log_dir = state_dir / "decision_log"
+    log_dir.mkdir(parents=True)
+    (log_dir / f"{DAY}.ndjson").write_text('{"kind": "STARTUP"}\n', encoding="utf-8")
+    args = ["--config", str(config_path), "--state-dir", str(state_dir)]
+
+    assert demo_run.main([*args, "report", "--day", DAY]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "day": DAY,
+        "records": 1,
+        "kinds": {"STARTUP": 1},
+    }
+
+
 def test_report_on_a_day_with_no_log_says_so_rather_than_failing(tmp_path, capsys):
     harness = build(tmp_path)
     config_path = written_config(tmp_path, harness)

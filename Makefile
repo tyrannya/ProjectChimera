@@ -27,7 +27,7 @@ DEMO_PARITY_DIR ?= $(DEMO_STATE_DIR)/parity
 	demo-run demo-status demo-replay-parity demo-report demo-soak-drill \
 	derivatives-plan derivatives-probe derivatives-snapshot \
 	verify-derivatives-snapshot p4-status p4-cell p4-btc p4-compare \
-        infer dry-run docker-build docker-up docker-down docker-logs check clean
+        infer docker-build docker-up docker-down docker-logs check clean
 
 PYTHON  ?= python
 EXCHANGE ?= binance
@@ -47,6 +47,9 @@ CONTRACT ?= btc-usdt-1h-gen1
 # Under data/, which .gitignore excludes: everything recorded before a
 # committed prospective_from is engineering data and must not be committed.
 RECORDER_BASE_DIR ?= data
+# The runner and replay read the contract's resolved root. Override this for
+# an existing recorder tree supplied independently of the recorder targets.
+DEMO_RECORDER_ROOT ?= $(RECORDER_BASE_DIR)/prospective/gen3
 # Seconds the bounded acceptance run records for. The adopted PR-05
 # acceptance criterion is a 60-minute run against the real public endpoints.
 RECORDER_SECONDS ?= 3600
@@ -56,7 +59,6 @@ EPOCHS   ?= 30
 # Run seed for the P2a benchmark; the checkpoint runs 42, 142, 242, 342, 442.
 SEED     ?= 42
 SEQ_LEN  ?= 64
-STRATEGY ?= NNPredictorStrategy
 MODE     ?= test
 
 help:  ## Show this help
@@ -69,7 +71,7 @@ help:  ## Show this help
 	@echo "                  EPOCHS=$(EPOCHS) SEQ_LEN=$(SEQ_LEN) MODE=$(MODE)"
 	@echo "                  CONTRACT=$(CONTRACT)"
 	@echo ""
-	@echo "LIVE TRADING IS OFF. See README 'Live trading protection'."
+	@echo "EXECUTION IS DRY-RUN ONLY. See README 'Live trading protection'."
 
 setup:  ## Install everything and the pre-commit hooks
 	$(PYTHON) -m pip install --upgrade pip setuptools wheel
@@ -80,12 +82,12 @@ lint:  ## Run all pre-commit hooks over the repository
 	$(PYTHON) -m pre_commit run --all-files
 
 format:  ## Auto-format with black
-	black chimera nn strategies tools tests
+	black chimera nn tools tests
 
 test:  ## Run the test suite
 	$(PYTHON) -m pytest
 
-smoke:  ## End-to-end smoke: data -> features -> training -> service -> risk
+smoke:  ## Offline smoke: synthetic data -> training -> local prediction -> risk
 	$(PYTHON) -m tools.smoke
 
 check: ## Everything the Definition of Done requires
@@ -154,14 +156,14 @@ recorder-preflight:  ## Can this network receive every stream acceptance needs? 
 	$(PYTHON) -m tools.recorder_preflight
 
 demo-replay-parity:  ## Section 10: replay the recorded minutes and compare the logs. Args: DEMO_DAYS="YYYY-MM-DD ..."
-	$(PYTHON) -m tools.replay_parity --config $(DEMO_CONFIG) --root $(RECORDER_BASE_DIR) \
+	$(PYTHON) -m tools.replay_parity --config $(DEMO_CONFIG) --root $(DEMO_RECORDER_ROOT) \
 		--live-log $(DEMO_STATE_DIR)/decision_log --days $(DEMO_DAYS)
 
 demo-run:  ## Run the demo runner as a service until Ctrl-C (dry-run venue; no live route)
-	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(RECORDER_BASE_DIR) run
+	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(DEMO_RECORDER_ROOT) run
 
 demo-status:  ## Print the demo runner's state as JSON
-	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(RECORDER_BASE_DIR) status
+	$(PYTHON) -m tools.demo_run --config $(DEMO_CONFIG) --root $(DEMO_RECORDER_ROOT) status
 
 demo-report:  ## Section 11.4's daily operational report. Args: DEMO_DAY=YYYY-MM-DD
 	$(PYTHON) -m tools.demo_report --config $(DEMO_CONFIG) --day $(DEMO_DAY) \
@@ -457,11 +459,8 @@ futures-dry-run-verify:  ## Recheck the committed futures dry-run report
 freeze-evidence:  ## Verify a frozen checksum manifest. Args: MANIFEST=artifacts/....txt
 	$(PYTHON) -m tools.freeze_evidence --verify $(MANIFEST)
 
-infer:  ## Serve the promoted model on port 3000
+infer:  ## Historical: serve the promoted model on port 3000
 	CHIMERA_MODELS_DIR=$(MODELS) uvicorn nn.infer_service:app --host 127.0.0.1 --port 3000
-
-dry-run:  ## Start Freqtrade in dry-run. Args: EXCHANGE STRATEGY
-	$(PYTHON) -m tools.run_bot --exchange $(EXCHANGE) --mode $(MODE) --strategy $(STRATEGY)
 
 docker-build:  ## Build all images
 	docker compose build

@@ -1675,7 +1675,6 @@ class DemoRunner:
         """
         root = self.state_dir / LOG_DIR_NAME
         persisted_head = self.last_record_hash
-        committed = self._last_record_minute()
         if verification is None:
             verification = verify_log(root)
         if verification.is_forged:
@@ -1736,6 +1735,7 @@ class DemoRunner:
 
         if cause is None:
             return None
+        committed = self._last_record_minute()
         return _Recovery(
             cause=cause,
             reason=detail,
@@ -1866,32 +1866,54 @@ class DemoRunner:
         return now_ns
 
     def _last_record_minute(self) -> tuple[int, str, bool] | None:
-        """The newest committed record's ``(minute_ms, kind, decided)``, or None.
+        """Return the committed minute and whether it already had a decision.
 
         ``decided`` is whether a record that FINISHES a minute (DECISION,
         INCOMPLETE_STATE, SKIPPED_STALE) for that same minute came before it in
         the same day file. R1-f's stall tick appends a FUNDING or a
         LIQUIDATION_TOUCH for the last processed minute after its DECISION, so a
         mid-minute kind at the tail does not by itself mean an undecided minute.
+
+        A restart can append STARTUP or RECOVERY and die before saving state.
+        Look past those records for a reconciliation directly chaining from
+        the saved head for the still-pending minute.
         """
         from chimera.demo.decision_log import day_files, read_records
 
+        restart_kinds = {RecordKind.STARTUP.value, RecordKind.RECOVERY.value}
+        newest: tuple[str, str, bool] | None = None
         for path in reversed(day_files(self.state_dir / LOG_DIR_NAME)):
-            newest: tuple[str, str] | None = None
+            last: tuple[str, str, bool] | None = None
+            last_before_restart: tuple[str, str, bool] | None = None
+            previous_hash = None
             finished: set[str] = set()
-            decided = False
             for record in read_records(path):
                 minute = record.get("minute")
                 if isinstance(minute, str) and minute:
                     kind = str(record.get("kind", ""))
-                    decided = minute in finished
-                    newest = (minute, kind)
+                    last = (minute, kind, minute in finished)
+                    if kind not in restart_kinds:
+                        last_before_restart = last
+                        previous_hash = record.get("prev_hash")
                     if kind in self._FINISHING_KINDS:
                         finished.add(minute)
-            if newest is not None:
-                stamp, kind = newest
-                return int(datetime.fromisoformat(stamp).timestamp() * 1000), kind, decided
-        return None
+            if newest is None and last is not None:
+                newest = last
+                if last[1] not in restart_kinds:
+                    break
+            if last_before_restart is not None:
+                if (
+                    last_before_restart[1:] == (RecordKind.RECONCILIATION.value, False)
+                    and previous_hash == self.last_record_hash
+                ):
+                    stamp = datetime.fromisoformat(last_before_restart[0])
+                    if int(stamp.timestamp() * 1000) == self.cursor.next_minute_ms():
+                        newest = last_before_restart
+                break
+        if newest is None:
+            return None
+        stamp, kind, decided = newest
+        return int(datetime.fromisoformat(stamp).timestamp() * 1000), kind, decided
 
     #: The kinds that finish a minute: its last word, written once it is decided.
     _FINISHING_KINDS = frozenset(
@@ -1996,10 +2018,19 @@ class DemoRunner:
         minute_record = triage.committed_minute_kind in (
             self._FINISHING_KINDS | self._MID_MINUTE_KINDS
         )
-        if (
-            triage.cause is RecoveryCause.LOG_AHEAD_OF_STATE
+        adopted_reconciliation = (
+            triage.cause in (RecoveryCause.LOG_AHEAD_OF_STATE, RecoveryCause.TORN_TAIL)
+            and triage.committed_minute_kind == RecordKind.RECONCILIATION.value
             and affected is not None
-            and minute_record
+            and affected == triage.committed_minute_ms
+        )
+        if adopted_reconciliation and (
+            self.last_reconcile_minute_ms is None or affected > self.last_reconcile_minute_ms
+        ):
+            self.last_reconcile_minute_ms = affected
+        if affected is not None and (
+            adopted_reconciliation
+            or (triage.cause is RecoveryCause.LOG_AHEAD_OF_STATE and minute_record)
         ):
             # The record for this minute is committed and complete; only the
             # state file naming it was lost. Leaving the cursor behind it made

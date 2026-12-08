@@ -7,6 +7,7 @@ the pipeline stops producing a loadable, self-consistent artifact.
 
 from __future__ import annotations
 
+import builtins
 import json
 
 import numpy as np
@@ -113,6 +114,37 @@ def test_training_produces_a_loadable_artifact(dataset, tmp_path):
     with torch.no_grad():
         out = model(torch.zeros(1, 16, len(feature_columns())))
     assert out.shape == (1, 3)
+
+
+def test_end_to_end_smoke_runs_without_the_inference_service(tmp_path, monkeypatch):
+    import_module = builtins.__import__
+
+    def offline_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name.split(".", 1)[0] == "fastapi" or name == "nn.infer_service":
+            pytest.fail(f"offline smoke tried to import {name}")
+        if name == "nn" and "infer_service" in (fromlist or ()):
+            pytest.fail("offline smoke tried to import nn.infer_service")
+        return import_module(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", offline_import)
+    from tools.smoke import run_smoke
+
+    results = run_smoke(tmp_path, rows=1000, seq_len=16)
+    prediction = results["prediction"]
+    assert prediction["model_version"] == results["training"]["version"]
+    assert set(prediction["probabilities"]) == {"SHORT", "HOLD", "LONG"}
+    assert all(0 <= p <= 1 for p in prediction["probabilities"].values())
+    assert sum(prediction["probabilities"].values()) == pytest.approx(1.0)
+    assert results["shape_rejection"] is True
+    assert results["risk"]["signal"] == prediction["signal"]
+    assert results["risk"]["allowed"] is True
+    assert results["risk"]["stake"] == pytest.approx(2000.0)
+    assert results["kill_switch"]["allowed"] is False
+    models_dir = tmp_path / "models"
+    assert not (models_dir / "current.json").exists()
+    report_path = models_dir / prediction["model_version"] / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["sealed_test"]["evaluated"] is False
 
 
 def test_training_does_not_promote_by_default(dataset, tmp_path):

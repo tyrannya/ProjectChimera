@@ -181,7 +181,8 @@ most 30 s old, and the kline stamp is at most a minute older than the heartbeat
 is about 90 s, and at worst about 152 s.
 
 The recorder and the service must share a host clock, as they do when both run
-with `--root data` on one machine.
+with the recorder base set to `data` and the runner's `--root` set to
+`data/prospective/gen3` on one machine.
 
 The newest normalized minute no longer decides anything here. It is still
 written into the stall records (`feed.newest_minute`) as a recorded fact, and
@@ -695,9 +696,10 @@ accumulates it. The completion record says so rather than inventing a number.
 exits **4**, not the halt exit 3. That covers a failed write of `risk.json`, a
 store, the carry ledger, the decision log or `runner_state.json`, and `ENOSPC`
 as much as `EIO` or `EROFS`. Before exiting, the process writes the failure into
-`state/demo/emergency_record.bin`: a fixed 4096-byte file created when the
-runner first starts, and rewritten in place so that a full disk can still take
-it. The first failure is never overwritten; the latest one sits beside it. If
+`emergency_record.bin` in the active state directory. Under the supplied unit
+that is `/var/lib/chimera-demo/emergency_record.bin`. The runner creates the
+4096-byte file at first start and rewrites it in place so that a full disk can
+still take it. The first failure is never overwritten; the latest one sits beside it. If
 even that write fails, stderr says so and the exit is still 4. The next start
 copies the trace into the log once, as `RECOVERY` `PERSISTENCE_FAILURE`, and
 halts on it before judging any state file. Free the space (section 8), then
@@ -762,7 +764,7 @@ Directly:
 
 ```
 python -m tools.recorder --base-dir data --log-level INFO run --metrics-port 9102
-python -m tools.demo_run --config conf/demo/pvc1.json --root data run --metrics-port 9103
+python -m tools.demo_run --config conf/demo/pvc1.json --root data/prospective/gen3 run --metrics-port 9103
 ```
 
 Supervised:
@@ -770,6 +772,22 @@ Supervised:
 ```
 sudo systemctl start chimera-recorder chimera-demo
 ```
+
+The recorder resolves its contract's storage root beneath `--base-dir`.
+Point the runner and replay `--root` at the resolved path that contains
+`normalized/`, `funding/` and `health/`. The supplied systemd recorder writes
+under `/var/lib/chimera/data/prospective/gen3`.
+The Make targets `demo-run`, `demo-status` and `demo-replay-parity` default to
+`$(RECORDER_BASE_DIR)/prospective/gen3`. Set `DEMO_RECORDER_ROOT` to read a
+different recorder tree. Recorder targets continue to use `RECORDER_BASE_DIR`
+as the parent directory.
+
+The demo unit passes the directory created by `StateDirectory` to
+`--state-dir`. With the supplied unit that is `/var/lib/chimera-demo`, owned
+by `chimera-runner`. Use the same state directory and recorder root when
+inspecting or operating that campaign from the CLI. Both units trust the
+read-only deployment checkout for Git source-identity checks. If you relocate
+the checkout, update each unit's working directory and Git trust path together.
 
 Containerised:
 
@@ -782,9 +800,10 @@ Confirm on `http://127.0.0.1:9103/metrics` that `chimera_demo_up` is 1, that
 minutes, and that `chimera_demo_heartbeat_timestamp` moves at least every 30
 seconds; and on
 `http://127.0.0.1:9102/metrics` that `chimera_recorder_up` is 1 for every
-stream. Both ports are bound on all interfaces by the Prometheus client and must
-be firewalled to the Prometheus host; the compose file publishes them on
-127.0.0.1 only.
+stream. Under systemd, both ports bind on all interfaces, so restrict them at
+the firewall to approved monitoring sources. Compose publishes the ports on
+the campaign host's loopback interface. See the off-host dead-man section for
+observer access.
 
 ## 3. Stop
 
@@ -804,18 +823,19 @@ fsyncs each record before it returns.
 
 ## 4. Clean restart
 
-Stop, read what the runner believes, start again:
+Stop, read what the runner believes, start again. Run the status command as
+`chimera-runner` when inspecting the state directory owned by the service:
 
 ```
 sudo systemctl stop chimera-demo
-python -m tools.demo_run --config conf/demo/pvc1.json --root data status
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json --root /var/lib/chimera/data/prospective/gen3 --state-dir /var/lib/chimera-demo status
 sudo systemctl start chimera-demo
 ```
 
 `status` prints `last_minute_processed` and `last_record_hash`, which is what
 the next start will continue from.
 
-**Do not delete `state/demo/runner_state.json` to "clean" a restart.** The
+**Do not delete `runner_state.json` from the state directory to "clean" a restart.** The
 runner refuses an unreadable state file rather than starting from an empty
 cursor, and starting from an empty cursor would reprocess minutes that already
 have records — two records for one minute, in an append-only log that cannot
@@ -1059,7 +1079,8 @@ window named below.
 ### Clearing an equity dispute
 
 ```
-python -m tools.demo_run --config conf/demo/pvc1.json --root data resolve \
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data/prospective/gen3 --state-dir /var/lib/chimera-demo resolve \
     --equity --note "the ledger is the campaign's accounting; checked both files"
 ```
 
@@ -1163,10 +1184,10 @@ The daily report is computed from the decision log alone, on purpose, so the
 current contents of these files are a separate question and you have to look:
 
 ```
-python -m json.tool state/demo/spot_store.json
-python -m json.tool state/demo/perp_store.json
-python -m json.tool state/demo/carry_ledger.json
-python -m json.tool state/demo/risk.json
+python -m json.tool /var/lib/chimera-demo/spot_store.json
+python -m json.tool /var/lib/chimera-demo/perp_store.json
+python -m json.tool /var/lib/chimera-demo/carry_ledger.json
+python -m json.tool /var/lib/chimera-demo/risk.json
 ```
 
 `FuturesState.disputed` maps symbol to description in each store,
@@ -1175,7 +1196,8 @@ python -m json.tool state/demo/risk.json
 both legs' stories and can say which one is right:
 
 ```
-python -m tools.demo_run --config conf/demo/pvc1.json --root data resolve \
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data/prospective/gen3 --state-dir /var/lib/chimera-demo resolve \
     --symbol "BTC/USDT:USDT" \
     --note "venue statement matched the local store at 14:07Z; ticket OPS-118"
 ```
@@ -1328,16 +1350,22 @@ persists no such halt (section 0.6).
 
 ## 7. Kill switch, flatten, resume
 
+These commands use the supplied systemd installation. Run the file and demo
+commands as `chimera-runner`. Run operator commands from the unit's checkout
+with `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=safe.directory`, and
+`GIT_CONFIG_VALUE_0=/opt/chimera` in their environment, as in the unit. For a
+direct run with the default configuration, use that run's recorder root and
+`state/demo`.
+
 ```
-touch state/demo/KILL_SWITCH
+touch /var/lib/chimera-demo/KILL_SWITCH
 ```
 
-**`state/demo/KILL_SWITCH`, not `user_data/KILL_SWITCH`.** The path in section
-11.5 of the adopted plan is `chimera/risk.py`'s default, which is the Freqtrade
-path. `tools/demo_run.py` constructs the demo's `RiskEngine` with
-`kill_switch_path = <state_dir>/KILL_SWITCH`, so the demo's switch is under the
-runner's own state directory. Mechanical correction, recorded here rather than
-left as a trap.
+The demo reads `<state_dir>/KILL_SWITCH`. That is
+`/var/lib/chimera-demo/KILL_SWITCH` under the supplied unit and
+`state/demo/KILL_SWITCH` for direct runs with the default configuration.
+The `user_data/KILL_SWITCH` path in section 11.5 of the adopted plan
+belongs to the retired Freqtrade runtime.
 
 The service halts on the switch at the next complete minute it decides, writes
 `HALT` and `SHUTDOWN`, and exits 3, which the unit does not restart. **Every
@@ -1353,15 +1381,17 @@ sudo systemctl stop chimera-demo
 If the position has to come down:
 
 ```
-python -m tools.demo_run --config conf/demo/pvc1.json --root data flatten \
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data/prospective/gen3 --state-dir /var/lib/chimera-demo flatten \
     --note "kill switch pulled during the 03:10Z venue incident; removing exposure"
 ```
 
 To come back, in this order:
 
 ```
-rm state/demo/KILL_SWITCH
-python -m tools.demo_run --config conf/demo/pvc1.json --root data resume \
+rm /var/lib/chimera-demo/KILL_SWITCH
+python -m tools.demo_run --config /opt/chimera/conf/demo/pvc1.json \
+    --root /var/lib/chimera/data/prospective/gen3 --state-dir /var/lib/chimera-demo resume \
     --note "venue incident closed; both stores reconciled; feed ages under 30s"
 sudo systemctl start chimera-demo
 ```
@@ -1403,7 +1433,7 @@ name the recorder's data directory and the runner's state directory
 respectively.
 
 ```
-df -h data state/demo
+df -h /var/lib/chimera/data/prospective/gen3 /var/lib/chimera-demo
 ```
 
 **Never delete a normalized day or a decision-log day file to make room.** A
@@ -1498,7 +1528,86 @@ waiting looks like `chimera_demo_state{state="READY"} == 1` with a heartbeat
 under 30 seconds old; whether the runner is halted is `RunnerHalted`, and how far
 behind the data it is, is `chimera_demo_last_minute_age_seconds`.
 
+### Off-host dead-man (R1-n)
+
+`RecorderDown` and `RunnerDown` are good alerts and they share a host with the
+processes they watch. Prometheus and Alertmanager are services in the same
+`docker-compose.yml`, so the arrangement reports a dead process and **cannot
+report a dead host**: when the machine goes, the recorder, the runner and the
+thing that was supposed to complain all go together, and the silence that
+follows is indistinguishable from a quiet night.
+
+So one more check runs **somewhere else**, on a timer, and it fails closed:
+
+```
+python -m tools.deadman_check --recorder http://recorder-host:9102/metrics --runner http://runner-host:9103/metrics
+```
+
+Exit 0 means both processes beat within 120 seconds — the same threshold the two
+Prometheus alerts use, asserted equal by the test suite so the two cannot drift
+apart. Exit 1 means at least one target is not *demonstrably* alive, and the
+reason is on stderr, one line per target. Exit 2 means invalid arguments,
+including non-finite or negative heartbeat tolerances or a non-positive
+timeout.
+
+| verdict | what it means |
+|---|---|
+| `STALE` | the endpoint answered, the heartbeat is older than the threshold: wedged |
+| `UNREACHABLE` | nothing answered: the process, the port, or the whole host |
+| `NO_SUCH_SERIES` | something answered but publishes no heartbeat: not the endpoint we think it is, or a process that stopped publishing |
+| `CLOCK_DISAGREEMENT` | the heartbeat is stamped more than 30 seconds in the checker's future by default |
+
+Every one of those is reported as dead. A dead-man switch that stayed quiet
+because it could not reach the host would be a switch that works only when
+nothing is wrong. Run it from a machine that is not the campaign host — a cheap
+VPS, a workstation, anything with a timer — and send the non-zero exit somewhere
+a person sees it. This tool deliberately has no notifier of its own: one would
+need a credential, and nothing in this runbook asks the campaign host to hold a
+credential it does not already need.
+
+For systemd, use metrics URLs on the campaign host's private network and allow
+the observer's source address through the metrics firewall. With Compose,
+keep the existing loopback bindings. Forward ports 9102 and 9103 from the
+campaign host's loopback interface over an approved SSH connection and point
+the observer at the corresponding local ports. Start and verify the check from
+the observer, and send non-zero exits to its alert destination.
+
+It touches no state directory, no ledger and no decision log, and it cannot
+resume, flatten or resolve anything. It reads two HTTP endpoints and exits.
+
+### The clocks, and why `chimera_recorder_clock_skew_ms` is not enough
+
+**chrony (or another NTP client) is required on the campaign host and on
+whatever host runs the dead-man check.** Not recommended — required, and here is
+the difference between the two clock facts:
+
+* `chimera_recorder_clock_skew_ms` compares the recorder's clock with the
+  **exchange's** event times, and `ClockSkew` fires when the absolute skew
+  exceeds 5 seconds for 5 minutes.
+  That is what makes minute keys trustworthy.
+* The dead-man's `CLOCK_DISAGREEMENT` compares the campaign host's clock with
+  the **observer's**. Freshness is a subtraction between two hosts, so if they
+  disagree, nothing can be said about whether a heartbeat is recent — and the
+  check says exactly that instead of guessing.
+
+Verify both before a campaign and after any host restart:
+
+```
+timedatectl show --property=NTPSynchronized --value
+chronyc tracking
+```
+
+A host whose clock is corrected by more than a second during a campaign gets an
+entry in the incident log (section 15): a correction moves wall time under the
+staleness, heartbeat and stall machinery, and an operator reading an age series
+across that moment needs to know it happened.
+
 ## 12. Daily reporting
+
+The reporting and replay examples below use the direct-run paths. For a
+service campaign, pass a deployment copy of the configuration whose
+`runner.state_dir` points to the unit's state directory. Replay also takes
+the service's recorder root and `decision_log` path explicitly.
 
 ```
 make demo-report DEMO_DAY=2026-09-19
@@ -1508,6 +1617,11 @@ python -m tools.demo_report --config conf/demo/pvc1.json --day 2026-09-19 --mark
 The report is computed from the decision log and writes no file; redirect it to
 keep it. Read `chain.ok`, `minutes.incomplete`, `halts.count`, `halts.causes`,
 `reconciliation.dispute_halts`, `ledger.equity.worst` and `funding.net`.
+
+For the quick log-file count from `tools.demo_run report`, pass the systemd
+state directory with `--state-dir /var/lib/chimera-demo` before `report`.
+That command reads runner state and needs only the configuration and day,
+plus the override when using the service's state directory.
 
 **The report scores nothing.** It counts halts and names their causes because
 operations needs that; it classifies `HALT`, `RESUME` and `RECOVERY` as
@@ -1521,7 +1635,7 @@ hypothesis.
 ```
 make demo-replay-parity DEMO_DAYS="2026-09-19"
 mkdir -p state/demo/parity
-python -m tools.replay_parity --config conf/demo/pvc1.json --root data \
+python -m tools.replay_parity --config conf/demo/pvc1.json --root data/prospective/gen3 \
     --live-log state/demo/decision_log --days 2026-09-19 --json
 python -m tools.demo_report --config conf/demo/pvc1.json --day 2026-09-19 \
     --parity-dir state/demo/parity
@@ -1544,7 +1658,7 @@ run. The file's schema is `chimera.operator-actions/1`, and its shape is in
 Then pass the committed file:
 
 ```
-python -m tools.replay_parity --config conf/demo/pvc1.json --root data \
+python -m tools.replay_parity --config conf/demo/pvc1.json --root data/prospective/gen3 \
     --live-log state/demo/decision_log --days 2026-09-19 --json \
     --operator-actions conf/demo/operator_actions/2026-09-19.json
 ```
@@ -1571,35 +1685,106 @@ zero `SKIPPED_STALE` minutes while the recorder was healthy and zero manual
 state edits**. That run is an operations task and nothing in CI can stand in for
 it. What the operator does:
 
-1. Write a `SOAK` configuration -- the profile is in the file, and
-   `parse_demo_config` demands the caller ask for the same one -- whose
-   `state_dir` is a fresh directory, and point `--root` at an engineering
-   recorder root. Never a CAMPAIGN state directory, and never the acceptance
-   recorder root.
-2. Start the service and leave it alone. "Unattended" is part of the
-   acceptance: no `flatten`, no `resume`, no `resolve`, and no edit of any file
-   under the state directory. If the run needs one of those, the run has found
-   something, and that finding is the result.
-3. Restart it once, cleanly (`sudo systemctl restart chimera-demo`: SIGTERM and
-   a fresh process, section 4). Note the minute.
-4. Kill it once, uncleanly (`kill -9` on the service's main pid). Note the
-   minute. systemd restarts it, and the recovery shows up as a `RECOVERY`
-   record whose cause names what was torn (section 5).
-5. Run the parity comparison **every day** as section 13 describes, keeping one
-   `<day>.json` verdict per day.
-6. At the end, read off the four facts the acceptance asks for, from the
-   evidence rather than from memory:
-   * every daily verdict carries `"parity": true` and the tool exited 0;
-   * `SKIPPED_STALE` appears in no `state/demo/decision_log/*.ndjson` line;
-   * each day's `python -m tools.demo_report` run verifies that day's hash
-     chain, which is what "no manual edit" means on disk;
-   * the record kinds in the log contain the restart's and the kill's
-     `STARTUP`s and exactly one `RECOVERY`, at the minutes noted in steps 3
-     and 4.
+1. Prepare dedicated recorder and runner units on the authorized engineering
+   host from the integrated checkout. Keep separate service users, a fresh
+   engineering recorder base and a fresh SOAK `StateDirectory`. Give the
+   recorder unit write access to its base and the runner read access to the
+   resulting storage root. In the SOAK unit, set both `Wants=` and `After=`
+   to name the dedicated recorder wherever the template names
+   `chimera-recorder.service`. Its `ExecStart` uses `--profile SOAK`, the
+   matching deployment configuration, `--state-dir ${STATE_DIRECTORY}` and the
+   recorder's resolved `--root`. Set `runner.state_dir` in that same SOAK
+   configuration to the unit's state directory for reports.
+2. Verify both clocks and off-host monitoring as in section 11. Run the
+   recorder preflight from section 1 and start the dedicated recorder. Check
+   that its supervised metrics show fresh, advancing heartbeats and required
+   streams, and that its normalized Spot and USD-M data contain a readable,
+   complete closed minute for the runner. `Type=simple` and `After=` order the
+   launches. Wait for the data before starting the runner. Confirm the
+   deployed revision in the recorder heartbeat and the runner's `STARTUP`,
+   and confirm the supervised runner is advancing in `/metrics`. Before
+   counting the soak, choose a future UTC minute boundary `T0` and record
+   `T0` and `T1 = T0 + 72 h`.
+   The expected minutes have open timestamps from `T0` inclusive to `T1`
+   exclusive, one every 60 seconds. Record the first and last expected opens
+   and the count of 4,320 independently of the decision log. Record a finite
+   publication and funding-settlement grace period for the UTC day boundaries
+   and the final cutoff. Grace allows an expected minute's record to arrive
+   after the cutoff, without changing the expected dates or count. Leave
+   state writes to the services throughout the run. `flatten`, `resume`,
+   `resolve` or a manual state edit invalidates this attempt.
+3. Use `systemctl restart` on the SOAK unit once. Record the UTC time and
+   the old and new main PIDs. Keep the systemd journal and the runner's
+   graceful `SHUTDOWN` and following `STARTUP` records.
+4. Send one `SIGKILL` (`kill -9` on the SOAK unit's main PID). Record the UTC
+   time and both PIDs, and retain the journal showing the signal and automatic
+   restart and the subsequent `STARTUP` record. Record any `RECOVERY` entries
+   and their cause. A kill between completed writes can leave a coherent
+   state that starts without a `RECOVERY` entry. Confirm that minute processing
+   resumes and include the affected interval in the parity check.
+5. For each UTC date touched by the soak, use the earlier of the following
+   UTC midnight and `T1` as that date's cutoff. Save a detached
+   log snapshot and the corresponding `runner_state.json` within the recorded
+   grace. Keep the log prefix through the state's `last_record_hash` and
+   verify it against that hash. Interpret `last_minute_processed` as the UTC
+   minute open in epoch milliseconds. It must reach the cutoff minus one
+   minute. Save a replay copy through the `DECISION` for that last expected
+   minute. If the checkpoint has moved farther, end the replay copy at that
+   record's `seq`, preserving earlier lines and their original filenames.
+   Keep both copies outside the live state directory.
 
-A `SKIPPED_STALE` minute while the recorder was healthy, a day that does not
-reach PARITY, or a state file changed by hand all fail the acceptance; so does
-needing an operator command to keep the run alive.
+   For each checkpoint, enumerate the expected opens in `[T0, cutoff)` in
+   60-second steps. Parse every `decision_log/*.ndjson` file in the checkpoint
+   and count records by their UTC `minute` field where `kind` is `DECISION`.
+   A 23:59 decision can sit in the following date's file. Save the expected
+   range, total and unique decision counts, duplicate and missing minute lists,
+   and the checkpoint cursor. Record any `INCOMPLETE_STATE` and
+   `SKIPPED_STALE` at the same opens alongside the recorder's health evidence.
+   Require exactly one decision per expected open,
+   subject only to a specifically permitted recovery exclusion below. The
+   final expected minute at each cutoff must have its decision within the
+   recorded grace. `minutes.first` and `minutes.last` in the daily report can
+   include operational records and cannot establish decision coverage.
+
+   Run `python -m tools.replay_parity` with `--profile SOAK`, the SOAK
+   configuration, the isolated recorder `--root`, `--live-log` pointing to
+   the replay copy, and `--json`. Replay cumulatively from the start of the
+   runner log through the cutoff, keeping any initial decisions before `T0`
+   for state continuity. Include the following UTC date in `--days` at a
+   midnight cutoff to read the prior day's 23:59 minute and its settlement.
+   Keep one `<day>.json` per day outside the live state directory. Each must
+   exit 0 and report `PARITY` with `"parity": true`. Run
+   `python -m tools.demo_report --profile SOAK` with the same configuration,
+   the relevant `--day` and `--parity-dir` for those verdicts. Check `chain.ok`
+   in each report.
+
+   Allow a missing interior decision only when the acceptance criteria
+   permit that specific recovery exclusion. Keep the `RECOVERY` record
+   identifying its exact `recovery.evidence_excluded_minute` and cause, the
+   matching `explained_exclusions` entry from the replay verdict, and journal
+   evidence tying the exclusion to the planned kill. Account for each excluded
+   minute individually. A recorder stall, incomplete input, or unclassified
+   gap does not supply a recovery exclusion.
+6. After the last expected decision or the end of the final grace period,
+   stop the runner cleanly. Preserve the final service journal, recorder
+   health evidence and state. Correlate any `SKIPPED_STALE` records with
+   recorder health and require zero while it was healthy. Verify the stopped
+   runner's full log with
+   `chimera.demo.decision_log.verify_log`, passing `expected_last_hash` from
+   `runner_state.json` as the expected tail. Repeat the coverage check on
+   that anchored log against the whole `[T0, T1)` range. Its persisted
+   `last_minute_processed` must reach at least `T1` minus one minute. Use
+   the operator log and service or access audit to account for every
+   intervention and confirm zero manual state edits. Check for any operator
+   records in the decision log as well.
+
+Acceptance requires both coverage and `PARITY` at every cutoff. A missing
+tail, a duplicate or unexplained missing decision, or a `SKIPPED_STALE` or
+`INCOMPLETE_STATE` minute while the recorder was healthy fails the attempt.
+Replaying the available prefix can still produce `PARITY` after a recorder
+stall. That verdict covers the observed prefix and leaves the scheduled
+coverage check failed. A manual state edit or operator command to keep the
+run alive also fails the attempt.
 
 **What CI does instead.** The `Synthetic soak (R1 72 h acceptance mirror)` job
 runs the `synthetic_soak` witness, which performs the same five clauses over 72
@@ -1638,6 +1823,70 @@ with the superseded one kept; it is never a regenerated one.
 Nothing in this section has happened. No prospective artifact exists in this
 repository, no research-question row has been added for one, and this document
 does not authorise a campaign, a promotion, or the use of real money.
+
+### Backup and restore drill (R1-n)
+
+An untested backup is a belief. The failure this guards against is not "nobody
+made a copy" — it is the ordinary one where a copy exists, is made nightly, is
+monitored, and turns out at the worst possible moment to be missing the
+directory that mattered. The drill archives both roots, restores them into
+scratch and checks the restored files against the archived bytes by SHA-256:
+
+For a quiesced pair of source roots:
+
+```
+python -m tools.backup_drill --recorder-root /var/lib/chimera/data/prospective/gen3 \
+    --state-dir /var/lib/chimera-demo --verify-source \
+    --archive "/backup/chimera-drill-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" \
+    --restore-to "/var/tmp/chimera-restore-drill-$(date -u +%Y%m%dT%H%M%SZ)"
+```
+
+Exit 0 means the restore was performed and verified on this host. Exit 1
+reports a failed drill, including a missing source or a difference in the
+restored files. Exit 2 reports invalid arguments or unsafe destinations. Use a
+new archive path and a new or empty scratch directory for each run. Keep both
+destinations separate from the source trees and from each other. Use
+destinations accessible only to the backup operator because the archive and
+the restored files contain runner state.
+
+With `--verify-source` the drill also compares the source file inventories
+before and after the copy and checks their contents against the archive and
+the restore. A detected source change fails the drill. Use this flag with
+quiesced roots or a common application-consistent snapshot.
+
+Two roots, because after R1-n they belong to two different Unix accounts and
+they are the only durable state the demo has: the recorder's storage root (raw,
+normalized, day manifests, `health/`) and the runner's state directory (carry
+ledger, risk snapshot, decision log, runner state).
+
+What it does not do, so that nobody discovers it mid-incident:
+
+* the drill walks the live roots and can capture files from different instants.
+  Atomic publication gives each parquet and manifest reader either the old
+  complete file or the new complete file. An append-only log can end at a
+  partial last line;
+* **it does not stop or signal either service.** A backup that halts a campaign
+  is a backup nobody runs;
+* **it does not copy anything off the host**, rotate, or encrypt. Where the
+  archive goes afterwards is an operator decision; a tool that shipped it
+  somewhere would need a credential;
+* **it refuses to restore into production.** A `--restore-to` that is, contains,
+  or sits inside either source root is rejected with exit 2 before anything is
+  written. The drill also refuses to use nonempty scratch or overwrite an
+  existing archive.
+
+For a paired backup intended for restart, stop both services cleanly before
+copying either root, or capture both roots in a common application-consistent
+snapshot. A live drill without `--verify-source` verifies byte recovery from
+the archive and can contain files from different instants. For a restart
+rehearsal, also check that the intended service accounts can read the files
+they need in the isolated restore deployment. Schedule quiesced backups
+outside the 72 h acceptance window.
+
+Run the drill on the engineering recorder and rehearsal state roots before
+the 72 h SOAK. Use a fresh `StateDirectory` for the acceptance attempt. Schedule
+subsequent drills on a timer. Weekly is enough for a campaign measured in
+months. Record each exit 1 in the incident log.
 
 ## 15. Incident recording
 
