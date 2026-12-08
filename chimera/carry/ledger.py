@@ -31,6 +31,7 @@ import logging
 import os
 import stat
 from dataclasses import dataclass, field, replace
+import re
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from chimera.carry.accounting import ZERO, CarryError
+from chimera.recorder.events import MAX_CANONICAL_NS, MIN_CANONICAL_NS
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +64,25 @@ logger = logging.getLogger(__name__)
 #: Aegis with to tell a settlement Aegis counted from one it missed. A version 1
 #: or 2 file carries no such fact and reads as ``None``: whether Aegis counted a
 #: settlement torn under it is then not provable, and the resolve refuses.
-LEDGER_SCHEMA = "chimera.carry-ledger/3"
+#:
+#: Version 4 (P1 #2 remediation) adds ``funding_evidence``: the full inputs of
+#: ONE settlement's FUNDING journal record -- its identity, side, quantity,
+#: rate, mark, window, booking minute, the minute's input digests and Aegis's
+#: funding guard before it -- written in the same save that notes
+#: ``aegis_funding_before``, before the executor books. The booking's own save
+#: clears the guard but KEEPS this: between that save and the record's append
+#: a process death leaves the settlement booked with no record anywhere, and
+#: this slot is what lets the next start re-evidence the record from facts it
+#: can verify -- the recorder's own row, the minute's own digests, the ledger's
+#: own per-side totals -- rather than invent any of them. It is cleared only
+#: once the record is verifiably in the log. A version 1, 2 or 3 file carries
+#: no such fact and reads as ``None``: a settlement booked under one of those
+#: whose record is missing is not re-evidenceable, and is refused rather than
+#: fabricated.
+LEDGER_SCHEMA = "chimera.carry-ledger/4"
 LEDGER_SCHEMAS_READ: tuple[str, ...] = (
     LEDGER_SCHEMA,
+    "chimera.carry-ledger/3",
     "chimera.carry-ledger/2",
     "chimera.carry-ledger/1",
 )
@@ -269,6 +287,18 @@ class CarryLedgerState:
     #: booking is torn -- the executor has it, this ledger does not -- the file
     #: still holds the guard as it was before that exact settlement.
     aegis_funding_before: dict[str, Any] | None = None
+    #: The full inputs of ONE settlement's FUNDING journal record (version 4),
+    #: saved in the same save that notes ``aegis_funding_before`` and cleared
+    #: only once the record is verifiably in the log. The booking's own save
+    #: clears the guard but KEEPS this: between that save and the record's
+    #: append a process death leaves the settlement booked with its evidence
+    #: nowhere else -- the rate, mark, notional and side exist only in that
+    #: record, and the owed entry the booking removed was the only durable
+    #: statement of the leg they were charged on. This slot is what the next
+    #: start re-evidences the record from, verifying every field against the
+    #: recorder's own row, the minute's own digests and the ledger's own
+    #: per-side totals. ``None`` on a file written before version 4.
+    funding_evidence: dict[str, Any] | None = None
     #: Non-empty means DISPUTED. Cleared only by :meth:`resolve`, with a note.
     disputed: str | None = None
     #: Every operator resolution, with its mandatory note. Append-only evidence.
@@ -323,6 +353,9 @@ class CarryLedgerState:
             "aegis_funding_before": (
                 None if self.aegis_funding_before is None else dict(self.aegis_funding_before)
             ),
+            "funding_evidence": (
+                None if self.funding_evidence is None else dict(self.funding_evidence)
+            ),
             "disputed": self.disputed,
             "resolutions": [dict(r) for r in self.resolutions],
             "marked_at_ns": dict(sorted(self.marked_at_ns.items())),
@@ -344,8 +377,18 @@ class CarryLedgerState:
             # Version 1 recorded no correction at all: unknown, so expired.
             correction = {"started_ns": CORRECTION_UNKNOWN_START, "target": None}
         # Versions 1 and 2 recorded no guard: unknown, which the resolve refuses.
+        # Version 3 keeps its guard; from version 4 on the constant moves and
+        # the guard's own readers must still find a version 3 file's one.
         aegis_before = (
             _aegis_funding_before(data.get("aegis_funding_before"))
+            if schema in (LEDGER_SCHEMA, "chimera.carry-ledger/3")
+            else None
+        )
+        # Versions before 4 recorded no funding evidence: a settlement booked
+        # under one of them whose record is missing is not re-evidenceable, and
+        # is refused rather than fabricated.
+        funding_evidence = (
+            _funding_evidence(data.get("funding_evidence"))
             if schema == LEDGER_SCHEMA
             else None
         )
@@ -417,6 +460,7 @@ class CarryLedgerState:
             identity_gap=_optional_decimal(data.get("identity_gap"), "identity_gap"),
             correction=correction,
             aegis_funding_before=aegis_before,
+            funding_evidence=funding_evidence,
             disputed=None if disputed is None else str(disputed),
             resolutions=[
                 {str(k): str(v) for k, v in dict(r).items()}
@@ -472,6 +516,94 @@ def _aegis_funding_before(raw: Any) -> dict[str, Any] | None:
     ):
         raise LedgerError(f"aegis_funding_before holds a malformed value: {raw!r}")
     return {"instant_ns": instant, "funding_adverse_streak": streak, "funding_halt": halt}
+
+
+#: The exact key set a version 4 ``funding_evidence`` slot carries: the
+#: settlement's identity and economics, the window and minute it was booked in
+#: and under, and Aegis's funding guard before it. The optional risk_mark is
+#: added by the save that marks the booked settlement.
+FUNDING_EVIDENCE_FIELDS: frozenset[str] = frozenset(
+    {
+        "instant_ns",
+        "settlement_id",
+        "symbol",
+        "rate",
+        "mark_price",
+        "quantity",
+        "side",
+        "open_instant_ns",
+        "booked_minute_ms",
+        "um_minute_digest",
+        "spot_minute_digest",
+        "inputs_hash",
+        "funding_adverse_streak",
+        "funding_halt",
+    }
+)
+
+
+def _funding_evidence(raw: Any) -> dict[str, Any] | None:
+    """A version 4 ``funding_evidence`` value, validated; malformed is refused.
+
+    The economics are finite decimal strings. Recovery checks the rate and price
+    against the recorder and compares the recomputed flow to the booked totals.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or set(raw) - {"risk_mark"} != FUNDING_EVIDENCE_FIELDS:
+        raise LedgerError(f"funding_evidence holds a malformed value: {raw!r}")
+    instant = raw["instant_ns"]
+    opened = raw["open_instant_ns"]
+    minute = raw["booked_minute_ms"]
+    streak = raw["funding_adverse_streak"]
+    if (
+        isinstance(instant, bool)
+        or not isinstance(instant, int)
+        or isinstance(opened, bool)
+        or not isinstance(opened, int)
+        or isinstance(minute, bool)
+        or not isinstance(minute, int)
+        or isinstance(streak, bool)
+        or not isinstance(streak, int)
+        or streak < 0
+        or not isinstance(raw["funding_halt"], bool)
+        or str(raw["side"]) not in ("LONG", "SHORT")
+    ):
+        raise LedgerError(f"funding_evidence holds a malformed value: {raw!r}")
+    for name in ("settlement_id", "symbol", "rate", "mark_price", "quantity"):
+        value = raw[name]
+        if not isinstance(value, str) or not value:
+            raise LedgerError(f"funding_evidence holds a malformed value: {raw!r}")
+    try:
+        rate, mark_price, quantity = (
+            Decimal(raw[name]) for name in ("rate", "mark_price", "quantity")
+        )
+    except InvalidOperation as exc:
+        raise LedgerError(f"funding_evidence holds malformed decimals: {raw!r}") from exc
+    if (
+        not all(value.is_finite() for value in (rate, mark_price, quantity))
+        or min(mark_price, quantity) <= ZERO
+    ):
+        raise LedgerError(f"funding_evidence holds invalid decimals: {raw!r}")
+    for name in ("um_minute_digest", "spot_minute_digest", "inputs_hash"):
+        value = raw[name]
+        if not isinstance(value, str) or not value:
+            raise LedgerError(f"funding_evidence holds a malformed value: {raw!r}")
+    if "risk_mark" in raw:
+        mark = raw["risk_mark"]
+        if (
+            not isinstance(mark, Mapping)
+            or set(mark) - {"after_hash"} != {"before_hash", "at_ns"}
+            or any(
+                not isinstance(mark[key], str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", mark[key]) is None
+                for key in mark.keys() & {"before_hash", "after_hash"}
+            )
+            or type(mark["at_ns"]) is not int
+            or not MIN_CANONICAL_NS <= mark["at_ns"] <= MAX_CANONICAL_NS
+        ):
+            raise LedgerError(f"funding_evidence holds a malformed risk mark: {mark!r}")
+    return dict(raw)
 
 
 def _now_text(instant_ns: int | None) -> str:
@@ -964,6 +1096,36 @@ class CarryLedger:
             "funding_adverse_streak": int(funding_adverse_streak),
             "funding_halt": bool(funding_halt),
         }
+
+    def note_funding_evidence(self, evidence: Mapping[str, Any]) -> None:
+        """Record one settlement's FUNDING-record inputs (version 4), before
+        the executor books it. The caller saves it in the same save that
+        notes Aegis's guard; the booking's own save keeps it, and only the
+        save that follows the record's append clears it.
+
+        The keys are exactly :data:`FUNDING_EVIDENCE_FIELDS`; the caller is
+        the one place that holds every one of them, assembled from the row it
+        just read, the leg that row is charged on and the minute it is booking
+        in. Nothing here computes or rewrites a value: this ledger is the
+        durable witness, not the authority.
+        """
+        self.state.funding_evidence = _funding_evidence(evidence)
+
+    def clear_funding_evidence(self, instant_ns: int) -> bool:
+        """Forget the evidence slot for the settlement at ``instant_ns``, and no
+        other. True if this call removed it.
+
+        Cleared only once the FUNDING record is verifiably in the log: the
+        slot's whole purpose is to survive every window between the booking's
+        save and that record, so nothing else may remove it -- not the booking
+        (which clears the guard in the same save), and not a start that merely
+        found the ledger ahead of the log.
+        """
+        evidence = self.state.funding_evidence
+        if evidence is None or evidence["instant_ns"] != int(instant_ns):
+            return False
+        self.state.funding_evidence = None
+        return True
 
     def end_correction(self) -> bool:
         """The position is no longer PARTIAL. True if a correction was cleared."""
