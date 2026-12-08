@@ -462,6 +462,7 @@ def test_citing_an_artifact_as_the_WRONG_deciding_class_is_refused(tmp_path: Pat
         "We found no omissions, and no part of [the block](artifacts/x/) is prospective evidence.",
         "We made the decision without treating [Engineering](artifacts/x/a.json) as prospective evidence.",
         "No part of either run, including [Engineering](artifacts/x/a.json), is prospective evidence.",
+        "No part of [Engineering](artifacts/x/) counts as a finding or is prospective evidence.",
         "The report does not cite the log and [Engineering](artifacts/x/) as prospective evidence.",
     ],
 )
@@ -505,6 +506,31 @@ def test_a_joined_affirmative_claim_owns_its_citation(tmp_path: Path) -> None:
     problems = citation_problems(tmp_path, DOCS)
     assert len(problems) == 1, problems
     assert "cites artifacts/current/data.json as prospective evidence" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "sentence, problem",
+    [
+        ("is not confirmatory evidence but is prospective evidence", "prospective evidence"),
+        ("is not prospective evidence and is confirmatory evidence", "confirmatory evidence"),
+        ("is not prospective evidence yet is the result", "as a result"),
+        ("is not prospective evidence and is not confirmatory evidence", None),
+        ("is not prospective evidence but remains an engineering log", None),
+    ],
+)
+def test_joined_predicates_can_reuse_one_cited_subject(
+    tmp_path: Path, sentence: str, problem: str | None
+) -> None:
+    write_artifact(
+        tmp_path, "artifacts/x", {EVIDENCE_CLASS_KEY: ENGINEERING, BLOCK_STATUS_KEY: "INVALID"}
+    )
+    write_doc(tmp_path, f"[Engineering](artifacts/x/) {sentence}.")
+    problems = citation_problems(tmp_path, DOCS)
+    if problem is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1, problems
+        assert problem in problems[0]
 
 
 def test_the_sentences_the_real_documents_actually_contain_still_pass() -> None:

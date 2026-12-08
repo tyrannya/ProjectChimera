@@ -102,21 +102,25 @@ EVIDENCE_SUFFIXES = (
 
 
 def evidence_class_of(directory: Path) -> str | None:
-    """What a run directory says it is, read from the artifact the run wrote.
+    """Read primary/derived lineage from the run directory's JSON artifacts.
 
-    ``None`` when nothing in the directory declares a class — the walk-forward
-    and diagnostics artifacts predate the distinction and are frozen as they
-    always were. Only an explicit ``derived`` is refused, so a new aggregator
-    has to opt *into* being excluded rather than remember to opt out.
+    The same key can hold a governance class in a manifest. Only the two
+    lineage labels apply here. Any explicit derived declaration bars freezing.
+    Older directories without a lineage declaration still default to primary.
     """
+    lineage = None
     for path in sorted(directory.glob("*.json")):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             continue
-        if isinstance(payload, dict) and EVIDENCE_CLASS_KEY in payload:
-            return str(payload[EVIDENCE_CLASS_KEY])
-    return None
+        if isinstance(payload, dict):
+            declared = payload.get(EVIDENCE_CLASS_KEY)
+            if declared == DERIVED:
+                return DERIVED
+            if declared == PRIMARY:
+                lineage = PRIMARY
+    return lineage
 
 
 def evidence_files(directories: Iterable[Path]) -> list[Path]:
@@ -132,21 +136,27 @@ def evidence_files(directories: Iterable[Path]) -> list[Path]:
     unclassified: list[Path] = []
     for directory in directories:
         directory = Path(directory)
-        if directory.is_file():
-            found.add(directory.resolve())
-            continue
-        if not directory.is_dir():
+        explicit_file = directory.is_file()
+        if not explicit_file and not directory.is_dir():
             raise SystemExit(f"{directory} is neither a file nor a directory")
-        for path in directory.rglob("*"):
-            if not (path.is_file() and path.suffix in EVIDENCE_SUFFIXES):
-                continue
+        paths = (
+            (directory,)
+            if explicit_file
+            else (
+                path
+                for path in directory.rglob("*")
+                if path.is_file() and path.suffix in EVIDENCE_SUFFIXES
+            )
+        )
+        for path in paths:
+            path = path.resolve()
             kind = evidence_class_of(path.parent)
             if kind == DERIVED:
                 derived.append(path.parent)
                 continue
-            if kind is None:
+            if kind is None and not explicit_file:
                 unclassified.append(path.parent)
-            found.add(path.resolve())
+            found.add(path)
     if derived:
         raise SystemExit(
             "refusing to freeze derived evidence: "
