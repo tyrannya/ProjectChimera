@@ -2,6 +2,8 @@
 
 Status: **standing engineering/governance procedure**. This document does not itself open a research checkpoint, change a scientific result, authorize live trading, or supersede a frozen preregistration.
 
+The [2026-12-08 owner decision on personal merge authority](governance/owner_personal_merge_2026-12-08.md) permits the owner to merge through `tyrannya` after documented independent technical review, successful exact-head CI and confirmed compatibility with current `main`. It preserves branch protection and all applicable scientific and operational gates.
+
 ## 1. Standing workflow
 
 Every substantive Claude Code task follows:
