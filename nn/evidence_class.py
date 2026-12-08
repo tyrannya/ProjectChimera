@@ -469,15 +469,15 @@ def _denies_claim(before_subject: str, subject: str, claim: str, after_claim: st
     ):
         return True
 
-    # A join directly before a citation and its own predicate starts a new clause.
-    # With an "as evidence" phrase, it can instead join objects of the same verb.
-    if (
-        DIRECT_PREDICATE.match(claim)
-        and CLAUSE_JOIN.search(prefix)
-        and not NEGATIVE_SUBJECT.match(prefix)
-    ):
-        prefix = ""
     denial = prefix + subject
+    # A direct predicate can reuse a cited subject after a preceding predicate.
+    # A negative subject still governs both predicates. An "as evidence" phrase
+    # may instead share a preceding verb with its other objects.
+    if DIRECT_PREDICATE.match(claim) and not NEGATIVE_SUBJECT.match(denial):
+        if CLAUSE_JOIN.search(subject):
+            denial = ""
+        elif CLAUSE_JOIN.search(prefix):
+            denial = subject
     return bool(
         NEGATIVE_SUBJECT.match(denial)
         or NEGATIVE_VERB.search(denial)
