@@ -123,21 +123,12 @@ RESTART_AT = 600  # day 1, 10:00 -- a graceful SIGTERM and a fresh process
 #:   to the committed record, decides nothing twice, and the day still reaches
 #:   PARITY with nothing excluded. That is what R1-b, R1-c and R1-j promise, and
 #:   it is what this witness holds the runtime to.
-#: * on the hour the transition appends its hourly RECONCILIATION first. A kill
-#:   between that and the DECISION leaves the minute part-recorded and
-#:   undecided, which `tools/replay_parity.py` explains and excludes by design --
-#:   but the recovering process, whose `last_reconcile_minute_ms` was never
-#:   persisted, reconciles AGAIN on the next minute, and that extra
-#:   RECONCILIATION is a comparable record in a minute nothing excludes. Every
-#:   later `parity_seq` is then off by one and the day reports DIVERGED. A run of
-#:   this soak with the kill at day 2, 06:00 showed exactly that: 4,319 of 4,320
-#:   minutes decided, one explained exclusion, 1,065 divergences. R1's
-#:   ACCEPTANCE asks for one `SIGKILL` *and* PARITY on every day, so that
-#:   combination is reachable only outside this window. Making it reachable
-#:   inside would mean changing R1-j's exclusion policy or persisting the
-#:   reconciliation cadence before the record, which is a design change beyond
-#:   this item and belongs in its own reviewed PR (R1's own KILL / STOP
-#:   condition).
+#: * on the hour, a kill after RECONCILIATION and before DECISION leaves the
+#:   minute part-recorded and undecided. The replay explains and excludes that
+#:   minute. The runner adopts the committed reconciliation as the anchor for
+#:   later checks, which keeps the following minutes comparable. The two
+#:   sides of this append boundary have a separate regression in
+#:   `test_r1j_replay_parity_policy.py`.
 KILL_AT = MINUTES_PER_DAY + 377
 STALL_FROM = MINUTES_PER_DAY + 840  # day 2, 14:00 -- the required stream freezes
 STALL_MINUTES = 30
