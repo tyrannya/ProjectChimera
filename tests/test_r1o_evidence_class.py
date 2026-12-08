@@ -549,6 +549,31 @@ def test_joined_predicates_can_reuse_one_cited_subject(
         assert problem in problems[0]
 
 
+@pytest.mark.parametrize(
+    "sentence, refused",
+    [
+        ("but its result is negative", True),
+        ("but the result is positive", True),
+        ("but its result is not positive", True),
+        ("and its result is not reported", False),
+        ("and the result is unavailable", False),
+    ],
+)
+def test_joined_result_subject_is_independent_of_a_prior_negative_subject(
+    tmp_path: Path, sentence: str, refused: bool
+) -> None:
+    write_artifact(
+        tmp_path, "artifacts/x", {EVIDENCE_CLASS_KEY: ENGINEERING, BLOCK_STATUS_KEY: "INVALID"}
+    )
+    write_doc(tmp_path, f"No part of artifacts/x is prospective evidence {sentence}.")
+    problems = citation_problems(tmp_path, DOCS)
+    if refused:
+        assert len(problems) == 1, problems
+        assert "as a result" in problems[0]
+    else:
+        assert problems == []
+
+
 def test_the_sentences_the_real_documents_actually_contain_still_pass() -> None:
     """A regression guard on the measured phrases, not on my memory of them."""
     from nn.research_state import FRONT_DOOR_DOCUMENTS

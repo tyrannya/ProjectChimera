@@ -482,11 +482,11 @@ def _denies_claim(
 
     denial = prefix + subject
     result_subject = RESULT_SUBJECT.match(claim)
-    # Scope local negation to the last joined assertion after the cited subject.
-    # Keep a negative subject shared by both predicates. An "as evidence"
-    # phrase may share one verb with its other objects.
-    if (DIRECT_PREDICATE.match(claim) or result_subject) and not NEGATIVE_SUBJECT.match(
-        denial
+    # A result assertion can introduce a new subject. A direct predicate
+    # inherits a negative subject, and an "as evidence" phrase may share one
+    # verb with its other objects.
+    if result_subject or (
+        DIRECT_PREDICATE.match(claim) and not NEGATIVE_SUBJECT.match(denial)
     ):
         clauses = COORDINATOR.split(after_subject)
         if len(clauses) > 1:
