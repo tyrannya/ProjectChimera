@@ -285,6 +285,13 @@ CLAUSE_JOIN = re.compile(r"\b(?:and|but|yet|so)\s*$", re.IGNORECASE)
 DIRECT_PREDICATE = re.compile(
     r"(?:is|are|counts|provides|shows|demonstrates)\b", re.IGNORECASE
 )
+RESULT_SUBJECT = re.compile(r"(?:the result is|its result)\b", re.IGNORECASE)
+RESULT_ABSENCE = re.compile(
+    r"\s+(?:(?:does|did)\s+not\s+exist"
+    r"|(?:is\s+)?(?:none|absent|unavailable|undefined|unreported"
+    r"|not\s+(?:available|known|published|recorded|reported)))\b",
+    re.IGNORECASE,
+)
 
 
 def _reference_key(label: str) -> str:
@@ -474,10 +481,13 @@ def _denies_claim(
         return True
 
     denial = prefix + subject
-    # Scope local negation to the last joined predicate after the cited subject.
+    result_subject = RESULT_SUBJECT.match(claim)
+    # Scope local negation to the last joined assertion after the cited subject.
     # Keep a negative subject shared by both predicates. An "as evidence"
     # phrase may share one verb with its other objects.
-    if DIRECT_PREDICATE.match(claim) and not NEGATIVE_SUBJECT.match(denial):
+    if (DIRECT_PREDICATE.match(claim) or result_subject) and not NEGATIVE_SUBJECT.match(
+        denial
+    ):
         clauses = COORDINATOR.split(after_subject)
         if len(clauses) > 1:
             denial = clauses[-1]
@@ -487,6 +497,7 @@ def _denies_claim(
         NEGATIVE_SUBJECT.match(denial)
         or NEGATIVE_VERB.search(denial)
         or (claim.casefold().startswith("as ") and NEGATIVE_USE.search(prefix))
+        or (result_subject and RESULT_ABSENCE.match(after_claim))
         or re.match(r"\s*[:=]\s*(?:no|none)\b", after_claim, re.IGNORECASE)
     )
 
