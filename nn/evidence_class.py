@@ -232,7 +232,7 @@ MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 EMPHASIS = re.compile(r"(?<!\w)[*_]{1,3}(?=\S)|(?<=\S)[*_]{1,3}(?!\w)")
 SENTENCE = re.compile(r".+?(?:(?<=[.!?;])(?=\s)|$)")
 COMMA_ASIDE = re.compile(r",\s*(?P<aside>[^,\s][^,]*),\s*$")
-COORDINATOR = re.compile(r"(?:and|or|but|yet|so)\b", re.IGNORECASE)
+COORDINATOR = re.compile(r"\b(?:and|or|but|yet|so)\b", re.IGNORECASE)
 
 #: How a document may *not* describe an artifact that is not PROSPECTIVE. Each
 #: entry is an affirmative claim that the cited artifact IS prospective
@@ -276,7 +276,9 @@ RESULT_CITATION_PATTERNS: tuple[str, ...] = (
 
 NEGATIVE_SUBJECT = re.compile(r"\s*(?:(?:and|but|or|so|yet)\s+)?(?:no|none|neither)\b", re.I)
 NEGATIVE_VERB = re.compile(
-    r"\b(?:not(?!\s+only\b)|never|cannot|forbids?|refuses?)\b", re.IGNORECASE
+    r"\b(?:not(?!\s+only\b)|never|cannot|forbids?|refuses?"
+    r"|by\s+no\s+means|in\s+no\s+sense|under\s+no\s+circumstances)\b",
+    re.IGNORECASE,
 )
 NEGATIVE_USE = re.compile(r"\bwithout\s+(?:treating|citing|using)\s*$", re.IGNORECASE)
 CLAUSE_JOIN = re.compile(r"\b(?:and|but|yet|so)\s*$", re.IGNORECASE)
@@ -459,7 +461,9 @@ def _claim_citations(
     return selected
 
 
-def _denies_claim(before_subject: str, subject: str, claim: str, after_claim: str) -> bool:
+def _denies_claim(
+    before_subject: str, subject: str, after_subject: str, claim: str, after_claim: str
+) -> bool:
     # A negative subject can include a citation inside a paired comma aside.
     earlier, _, prefix = before_subject.rpartition(",")
     if (
@@ -470,12 +474,13 @@ def _denies_claim(before_subject: str, subject: str, claim: str, after_claim: st
         return True
 
     denial = prefix + subject
-    # A direct predicate can reuse a cited subject after a preceding predicate.
-    # A negative subject still governs both predicates. An "as evidence" phrase
-    # may instead share a preceding verb with its other objects.
+    # Scope local negation to the last joined predicate after the cited subject.
+    # Keep a negative subject shared by both predicates. An "as evidence"
+    # phrase may share one verb with its other objects.
     if DIRECT_PREDICATE.match(claim) and not NEGATIVE_SUBJECT.match(denial):
-        if CLAUSE_JOIN.search(subject):
-            denial = ""
+        clauses = COORDINATOR.split(after_subject)
+        if len(clauses) > 1:
+            denial = clauses[-1]
         elif CLAUSE_JOIN.search(prefix):
             denial = subject
     return bool(
@@ -505,9 +510,11 @@ def _citations(
                 if not subjects:
                     continue
                 subject_start = min(claim.start(), min(c.start for c in subjects))
+                subject_end = max(c.end for c in subjects)
                 if _denies_claim(
                     prose[sentence.start() : subject_start],
                     prose[subject_start:predicate],
+                    prose[subject_end:predicate],
                     claim[0],
                     prose[claim.end() : sentence.end()],
                 ):

@@ -512,9 +512,19 @@ def test_a_joined_affirmative_claim_owns_its_citation(tmp_path: Path) -> None:
     "sentence, problem",
     [
         ("is not confirmatory evidence but is prospective evidence", "prospective evidence"),
+        (
+            "is not confirmatory evidence but instead is prospective evidence",
+            "prospective evidence",
+        ),
         ("is not prospective evidence and is confirmatory evidence", "confirmatory evidence"),
+        (
+            "is not prospective evidence and also is confirmatory evidence",
+            "confirmatory evidence",
+        ),
         ("is not prospective evidence yet is the result", "as a result"),
+        ("is not prospective evidence but in fact is the result", "as a result"),
         ("is not prospective evidence and is not confirmatory evidence", None),
+        ("is not prospective evidence and by no means is the result", None),
         ("is not prospective evidence but remains an engineering log", None),
     ],
 )
