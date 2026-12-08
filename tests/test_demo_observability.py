@@ -657,7 +657,20 @@ def test_the_runner_never_uses_a_telemetry_call_as_a_value():
     # liquidation flatten a crash interrupted (`_complete_interrupted_touch`) --
     # the hedge moves and the runner halts, with no tick to refresh the gauges,
     # exactly as on the two paths above.
-    assert len(calls) == 12, f"expected twelve emission points, found {len(calls)}"
+    #
+    # Thirteen since P2: a fourth `on_position`, in the same recovery when the
+    # flatten could NOT be finished -- the touched minute's own row carries no
+    # book or mark, so one leg closed, the other stays held, and the runner
+    # halts with no tick to refresh the gauges. An operator scraping the
+    # halted process must see the partial close, not the HEDGED state the
+    # touch was recorded at.
+    #
+    # Fourteen since P2's second shape: a fifth `on_position`, where the
+    # recovery left the OTHER leg open on a minute that CAN price it --
+    # the perpetual closed, the spot order refused -- whatever the ledger
+    # then admits to mark: the runner halts and no tick ever refreshes
+    # the gauges, so this emission does.
+    assert len(calls) == 14, f"expected fourteen emission points, found {len(calls)}"
     assert {call.func.attr for call in calls} == {
         "on_state",
         "on_log_write_error",

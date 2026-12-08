@@ -372,6 +372,52 @@ keeps the entry. The service does not restart a halted campaign
 command exits halted, as it should. The safety pass's touch uses an equity that
 leaves the unknown settlement out; that is unchanged.
 
+**A booking whose record a process death left unwritten is re-evidenced by the
+next start** (P1 #2). The booking's own ledger save clears the guard and drops
+the owed entry, and the `FUNDING` record -- the only place the settlement's
+rate, mark, notional, side and signed flow exist -- is appended after it: a
+death between the two left the settlement booked and counted with no record
+anywhere, permanently. The carry ledger (`chimera.carry-ledger/4`) now keeps a
+`funding_evidence` slot, written in the same save that notes Aegis's guard and
+cleared only once the record is verifiably in the log. A start that finds a
+slot whose settlement is booked with no record writes the record from it, and
+believes the slot only against what it can check independently: the
+recorder's own settlement row, the booked minute's own recorded digests, the
+ledger's own per-side movement since the last recorded booking, and Aegis's
+guard proved from the slot's recorded prior. The per-side baseline includes
+completed legacy torn resolutions after the latest `FUNDING` totals. If the
+process also missed persisting the new equity to Aegis, the booked save
+contains both Aegis hashes for the transition and the original mark time.
+Recovery can apply the mark at its original UTC time, including the first
+mark of a new UTC day at unchanged equity. A retry after that mark reaches
+disk can verify the full resulting Aegis state before writing the record.
+If the record already exists while the slot still stands, recovery checks
+the logged equity and risk transition before retiring the slot, even when
+both stored risk hashes are equal. A contradictory mark leaves the slot in
+place. After `resolve --emergency`, startup can prove the saved mark through
+the recorded persistence halt and complete it while Aegis remains halted.
+For a funding interruption without an emergency trace, no operator action is
+required and none exists; the record carries the settlement's own evidence and
+its `runner_now_ns` is the recovery start's, which is what a restart's records
+always carry. Three halts name what the step refused, and none has a clearing
+path, because in each case writing the record would mean inventing its inputs:
+
+* `funding_evidence_unverifiable` -- the row, the recorded minute or the
+  ledger's totals do not match the slot, or Aegis's guard contradicts the
+  code's own order. Check the named pair of values; a row or a recorded file
+  that genuinely changed is a finding in its own right, and the halt stands
+  until it is explained.
+* `funding_evidence_unresolved` -- a settlement was booked under a slot for
+  another whose record is still missing. Run the start again: the standing one
+  is recovered first, and the new settlement books on the start after it.
+* `funding_record_unrecoverable` -- the ledger holds a settled instant with
+  neither a `FUNDING` record nor a `funding_booking_torn` resolution, and was
+  written before `/4`, so it holds no evidence to rebuild a record from.
+  Writing one would mean inventing its inputs, so the halt stands and the
+  operator adjudicates from the files. A settlement resolved by
+  `resolve --ledger funding_booking_torn` before `/4` is the one lawful
+  recordless state, and stands as it is.
+
 The entry answers only the exposure it actually held (RR-1). A touch flattens at
 the close of the minute that touched -- where a replay's own tick flattens --
 and records that close on the entry (`held_until_ns`). A row stamped at or
@@ -502,6 +548,66 @@ turnover and reached `risk.update_equity` — a campaign that traded enough woul
 have halted on a drawdown limit against cash it never spent. If you are
 reconciling a report to section 6.6 by hand, use the equity line above.
 
+A tenth, about which price the equity is valued at (R1-l). **The perpetual leg
+is valued at its MARK, and it is the only term that is.** `unrealised` above is
+the perpetual's `unrealised_pnl` at the minute's `mark_close` — for the carry's
+SHORT leg `Q * (entry - mark)`, computed by the futures layer's own function
+(`chimera.futures.accounting.unrealised_pnl`, the one a single-leg runtime
+inherits) — so the equity the carry ledger marks, the equity `update_equity`
+hands Aegis for its drawdown and daily-loss guards, and the equity section 6.7
+compares with `Q * mark_high * maintenance_margin_rate` are one number, priced
+the way its threshold is. Before R1-l the perpetual was valued at the kline
+close, so on a minute whose mark sat above the close a touch read as "not
+touched" by exactly `Q * (mark - close)`, and the reverse on a minute below it.
+
+* **Spot** is valued at its kline close. Spot has no mark price; the close is
+  what the inventory is worth, and there is no second number to disagree with.
+* **`basis` and section 6.5's running identity stay on the two closes.** They
+  are spreads the rule reads and the ledger reconciles, not valuations, so a
+  mark off its close moves neither. The executors' fill reference stays the
+  close, and a funding settlement is still charged at the settlement's own
+  recorded mark.
+* **Where the price is documented.** Every `DECISION` record already carries
+  `inputs.mark`, and `mark` is one of the canonical inputs `inputs_hash` is
+  taken over, so the valuation price is decision evidence without a new field.
+  No record, persisted field, schema or hash changed; only the equity values
+  that already reach `ledger_effect.equity`, `risk.json` and `carry_ledger.json`
+  are now mark-priced. `CarryMark.perp_mark`, in memory only, names the price
+  the perpetual term used (`None` when the perpetual is flat).
+* **No usable mark.** An absent, NaN, infinite, zero or negative mark is not a
+  price (`chimera.carry.hedge.valuation_mark`). A perpetual row that says its
+  mark arrived but carries no usable one makes the minute `INCOMPLETE`
+  (`um_mark`), exactly as a missing mark does: no rule evaluates. A non-flat
+  perpetual leg is never valued without one, and never at the close instead:
+  the safety pass halts `liquidation_unknown`, and an operator `flatten` on
+  such a minute still sends both reduce-only orders, saves the ledger and
+  writes its completion record, but values nothing new — Aegis's equity is
+  unchanged and the ledger keeps its last real `last_equity` — unless the
+  perpetual reached flat. A flat perpetual needs no price at all.
+  * **What that completion record says.** The reduction really paid fees and
+    slippage and really realised PnL, and the ledger saved with it holds them,
+    so the record's `ledger_effect` quotes those cumulative `fees`, `slippage`,
+    `realised` and `funding` figures. Its `equity` is the ledger's last
+    genuinely valued equity — the same number the previous record carried and
+    `risk.json` still holds — not a fresh valuation and never one at the close.
+    The `position_after` block in the same record shows the perpetual still
+    held, which is how to tell the two apart. Without the block the saved
+    ledger would stand ahead of the log's last `ledger_effect`, and every later
+    start would report `LOG_BEHIND_STATE` — a crash that never happened. A
+    process that really dies between the ledger save and this record still
+    leaves exactly that state and is still reported as `LOG_BEHIND_STATE`. The
+    next minute that can value the position marks it, and its `ledger_effect`
+    carries the new equity. A ledger that was never valued has no equity to
+    repeat, and the block is then left out, as it is for a ledger that may not
+    speak.
+  * If a minute is missing an entire price row, the reduction skips the leg
+    without its recorded close. The other leg can still reduce using its own
+    close and book. The ledger saves any costs incurred and retains its last
+    valued equity because the basis and identity require both closes.
+    Operator `flatten` records the resulting positions and costs. Recovery
+    of an interrupted liquidation records `liquidation_unfinished` if
+    either leg remains held.
+
 An eighth, about what a dispute does and does not cost. The carry ledger books
 each leg at its own level — the spot inventory at the spot leg's VWAP, the
 perpetual's 1x margin at the perpetual's — and moves `free_cash` by the change
@@ -577,7 +683,7 @@ Each needs `--note` (a note that is empty or only whitespace is refused), and
 | a leg's reconciliation mismatch (store and Aegis) | `resolve --symbol SYMBOL` | clears the store's and Aegis's flag and reconstructs from the stores |
 | `ledger_store_mismatch` | `resolve --ledger ledger_store_mismatch` | **re-books** the ledger's levels from the stores; the opening instant comes from the crashed minute, and a one-legged position gets the correction it would have started |
 | `asymmetric_close` | `resolve --ledger asymmetric_close` | **re-books** as above. If one leg still holds, `flatten` it instead |
-| `funding_booking_torn` | `resolve --ledger funding_booking_torn` | **re-books** the settlement the executor booked and the ledger did not, from the recorder's own settlement row. Aegis counts it only when it is proved not to have already: the carry ledger (`chimera.carry-ledger/3`) records Aegis's funding guard as it stood before that exact settlement, saved before the executor booked it, and Aegis must hold either that guard (missed: noted now) or that guard carried through this one settlement (counted: not noted again). A ledger written before `/3`, or an Aegis in neither state, is **refused** |
+| `funding_booking_torn` | `resolve --ledger funding_booking_torn` | **re-books** the settlement the executor booked and the ledger did not, from the recorder's own settlement row. Aegis counts it only when it is proved not to have already: the carry ledger (`chimera.carry-ledger/3`, kept by `/4`) records Aegis's funding guard as it stood before that exact settlement, saved before the executor booked it, and Aegis must hold either that guard (missed: noted now) or that guard carried through this one settlement (counted: not noted again). A ledger written before `/3`, or an Aegis in neither state, is **refused**. The settlement's `FUNDING` record -- its rate, mark, notional and flow -- is completed by the next start, from the `funding_evidence` slot the booking's save kept, verified against the row, the minute's digests and the ledger's per-side totals; a ledger written before `/4` keeps no slot, so a settlement resolved under one stands on its completion record alone |
 | `stale_leg` | `resolve --ledger stale_leg` | **re-marks** both legs at the next undecided minute |
 | `ledger_unreadable`, `ledger_capital_mismatch`, `{leg}_ledger_regressed`, `{leg}_store_unreadable`, `identity_violation`, `ledger_behind_log` | `resolve --ledger KIND` | **refuses**, naming the fact no file holds. Restore the file from a good copy (section 6) |
 | Aegis equity dispute (R1-b) | `resolve --equity` | adopts the ledger's equity: request record first |
@@ -607,8 +713,32 @@ with `HEDGE_CORRECTION`. The window's start is in `carry_ledger.json`, so a
 restart does not renew it. A ledger written before R1-i has no start and is
 treated as expired. Liquidation is checked on the perpetual leg's own quantity,
 so a perpetual-only position is checked. A spot-only one has nothing to
-liquidate. A touch's flatten hands Aegis the post-flatten equity, and a touch
-interrupted by a crash is completed by the next start.
+liquidate. A touch's flatten hands Aegis the post-flatten equity, and the next
+start attempts to complete a touch a crash interrupted. With any leg still
+open the touch remains unfinished: the halt usually records
+`liquidation_unfinished`, but a funding-processing error may be the first
+halt reason instead -- an unreadable settlement row, a booking a disputed
+ledger refused. The costs the flatten actually incurred -- the closed leg's
+fees, slippage and realised PnL -- are preserved with the ledger, unless the
+fee history itself is disputed: a `*_ledger_regressed` leaves the executed
+close in the executor's own accounting -- the carry ledger refuses it
+whether one leg closed or both, and `resolve --ledger` refuses to choose
+between two fee histories -- and both files keep the last equity genuinely
+valued. The reconcile books each leg's own costs as it reaches it, so the
+sound leg's fees, slippage and realised PnL may already sit on the carry
+ledger by the time the other leg's regression is discovered: that is a
+half-booked close, not an inconsistency, and it is the expected state. The
+regressed leg's refusal also skips the position restatement, so the ledger
+holds the pre-close levels beside the sound leg's booked costs, and the
+dispute names the leg whose history is in question; nothing already booked
+is unbooked, and no valuation is taken on top of either file. Even when
+both legs reached flat, the first halt then names the
+ledger's dispute rather than claiming the completion: the record's
+`position_after` states the flat legs, and the touch's own sequence stays
+open in the journal. A dispute that survives the recovery -- the asymmetric
+close it leaves, a regressed fee history -- surfaces at the next start,
+which stops on it before anything can run again. A touched minute with no
+usable mark never values the leg that is still held.
 
 *The crash harness.* `tests/test_r1i_crash_harness.py` runs in CI on Linux and
 Windows. It kills each transition at every persistence step and requires

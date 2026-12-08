@@ -1152,7 +1152,9 @@ class RiskEngine:
             self.state.daily_pnl = equity - self.state.day_start_equity
             self.halt(f"equity is non-positive: {equity}")
         else:
-            self._record_equity(equity)
+            halt_reason = self._record_equity(self.state, equity)
+            if halt_reason is not None:
+                self.halt(halt_reason)
         self._persist()
 
     def _prune_order_times(self) -> None:
@@ -1193,24 +1195,37 @@ class RiskEngine:
         """
         if self._continuity_guard("update_equity"):
             return
+        halt_reason = self._mark_equity(self.state, equity, now)
+        if halt_reason is not None:
+            self.halt(halt_reason)
+        self._persist()
+
+    def equity_mark_snapshot(self, equity: float, now: datetime) -> dict[str, Any]:
+        """Predict the full state of a mark without publishing it or alerting."""
+        state = RiskState.from_dict(self.snapshot())
+        halt_reason = self._mark_equity(state, equity, now)
+        if halt_reason is not None and not state.halted:
+            state.halted = True
+            state.halt_reason = halt_reason
+        return state.snapshot()
+
+    def _mark_equity(
+        self, state: RiskState, equity: float, now: datetime | None
+    ) -> str | None:
         if equity <= 0:
-            self.state.equity = equity
-            self.state.daily_pnl = equity - self.state.day_start_equity
-            self.halt(f"equity is non-positive: {equity}")
-            self._persist()
-            return
+            state.equity = equity
+            state.daily_pnl = equity - state.day_start_equity
+            return f"equity is non-positive: {equity}"
 
         stamp = now or datetime.fromtimestamp(self._clock(), timezone.utc)
         today = stamp.date().isoformat()
-        if self.state.day != today:
-            self.state.day = today
-            self.state.day_start_equity = equity
+        if state.day != today:
+            state.day = today
+            state.day_start_equity = equity
+        return self._record_equity(state, equity)
 
-        self._record_equity(equity)
-        self._persist()
-
-    def _record_equity(self, equity: float) -> None:
-        """Record a positive equity and trip the two account guards on it.
+    def _record_equity(self, state: RiskState, equity: float) -> str | None:
+        """Record positive equity and report which account guard it breaches.
 
         Split out of :meth:`update_equity` so that
         :meth:`adopt_reconciled_equity` evaluates the SAME guards on the same
@@ -1223,25 +1238,24 @@ class RiskEngine:
         that is correcting a stale reading of an old one is not entitled to make
         it. The caller has already established ``equity > 0``.
         """
-        self.state.equity = equity
-        self.state.peak_equity = max(self.state.peak_equity, equity)
-        self.state.daily_pnl = equity - self.state.day_start_equity
+        state.equity = equity
+        state.peak_equity = max(state.peak_equity, equity)
+        state.daily_pnl = equity - state.day_start_equity
 
-        drawdown = (self.state.peak_equity - equity) / self.state.peak_equity
+        drawdown = (state.peak_equity - equity) / state.peak_equity
         if drawdown >= self.limits.max_drawdown_pct:
-            self.halt(
-                f"max drawdown breached: {drawdown:.2%} >= "
-                f"{self.limits.max_drawdown_pct:.2%}"
+            return (
+                f"max drawdown breached: {drawdown:.2%} >= {self.limits.max_drawdown_pct:.2%}"
             )
-            return
 
-        if self.state.day_start_equity > 0:
-            daily_loss = (self.state.day_start_equity - equity) / self.state.day_start_equity
+        if state.day_start_equity > 0:
+            daily_loss = (state.day_start_equity - equity) / state.day_start_equity
             if daily_loss >= self.limits.max_daily_loss_pct:
-                self.halt(
+                return (
                     f"max daily loss breached: {daily_loss:.2%} >= "
                     f"{self.limits.max_daily_loss_pct:.2%}"
                 )
+        return None
 
     def current_drawdown(self) -> float:
         if self.state.peak_equity <= 0:

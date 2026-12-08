@@ -179,7 +179,9 @@ INVENTORY: Mapping[str, LimitReach] = {
         restart="day and day_start_equity persist; the day rolls on the decision clock",
         chain=(
             ("chimera.risk:RiskEngine._record_equity", "self.limits.max_daily_loss_pct"),
-            ("chimera.risk:RiskEngine.update_equity", "self._record_equity("),
+            ("chimera.risk:RiskEngine._mark_equity", "self._record_equity("),
+            ("chimera.risk:RiskEngine.update_equity", "self._mark_equity("),
+            ("chimera.risk:RiskEngine.update_equity", "self.halt(halt_reason)"),
             ("chimera.demo.runner:DemoRunner._decide", "self.risk.update_equity("),
         ),
     ),
@@ -216,7 +218,9 @@ INVENTORY: Mapping[str, LimitReach] = {
         restart="peak_equity persists (R1-b)",
         chain=(
             ("chimera.risk:RiskEngine._record_equity", "self.limits.max_drawdown_pct"),
-            ("chimera.risk:RiskEngine.update_equity", "self._record_equity("),
+            ("chimera.risk:RiskEngine._mark_equity", "self._record_equity("),
+            ("chimera.risk:RiskEngine.update_equity", "self._mark_equity("),
+            ("chimera.risk:RiskEngine.update_equity", "self.halt(halt_reason)"),
             ("chimera.demo.runner:DemoRunner._decide", "self.risk.update_equity("),
         ),
     ),

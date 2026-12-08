@@ -171,6 +171,25 @@ def test_freezing_refuses_a_directory_that_declares_itself_derived(sandbox):
         _freeze(sandbox, sandbox / "artifacts" / "benchmark" / "demo_comparison")
 
 
+@pytest.mark.parametrize("filename", [None, "p2b_comparison.json"])
+def test_governance_manifest_cannot_override_derived_lineage(sandbox, filename):
+    report = sandbox / "artifacts" / "benchmark" / "demo_comparison"
+    (report / "manifest.json").write_text(
+        json.dumps({EVIDENCE_CLASS_KEY: "ENGINEERING"}), encoding="utf-8"
+    )
+    with pytest.raises(SystemExit, match="refusing to freeze derived evidence"):
+        _freeze(sandbox, report if filename is None else report / filename)
+
+
+def test_governance_manifest_can_coexist_with_primary_lineage(sandbox):
+    cell = sandbox / "artifacts" / "benchmark" / "demo_cell"
+    (cell / "manifest.json").write_text(
+        json.dumps({EVIDENCE_CLASS_KEY: "ENGINEERING"}), encoding="utf-8"
+    )
+    assert freeze_evidence.evidence_class_of(cell) == PRIMARY
+    assert freeze_evidence.check(_freeze(sandbox, cell / "p2b.json")) == []
+
+
 def test_freezing_a_glob_that_caught_a_report_refuses_rather_than_dropping_it(sandbox):
     """The realistic mistake: `--out ... artifacts/benchmark/btc_p2b_*`.
 

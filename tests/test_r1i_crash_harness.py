@@ -31,6 +31,7 @@ the trace in the reserve, and a restart that halts on it and recovers through
 from __future__ import annotations
 
 import errno
+import json
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -90,8 +91,10 @@ class Scenario:
     #: Exact recovery required (the R1-i blocker remediation's resolve sweeps):
     #: no kill point may pass by excluding a minute, Aegis's funding streak is
     #: compared with the reference's as each left it before its operator
-    #: `resume`, every OPERATOR request must be completed or reported, and no
-    #: settlement may be booked twice in the log.
+    #: `resume`, every OPERATOR request must be completed or reported, and
+    #: every settlement the ledger holds is evidenced by exactly one FUNDING
+    #: record -- recorded once by the booking or re-evidenced once by the
+    #: recovery, never neither, never twice.
     exact: bool = False
     #: The one exclusion an exact scenario may record, and only where it is
     #: true: a torn-funding re-book killed after its ledger save and before its
@@ -784,7 +787,12 @@ def _exact(state_dir: Path, since: int, permitted: str | None = None) -> list[st
             )
     requested: set[int] = set()
     closed: set[int] = set()
+    #: The evidence records: one FUNDING per settled instant, no more, no
+    #: less. The torn-resolve completions are a SEPARATE witness -- the
+    #: operator's own -- and may stand beside the record exactly once, never
+    #: in place of it.
     booked: dict[int, int] = {}
+    completions: dict[int, int] = {}
     for record in records(state_dir):
         operator = record.get("operator")
         if isinstance(operator, dict):
@@ -801,7 +809,7 @@ def _exact(state_dir: Path, since: int, permitted: str | None = None) -> list[st
                 and isinstance(rebook, dict)
             ):
                 instant = int(rebook["instant_ns"])
-                booked[instant] = booked.get(instant, 0) + 1
+                completions[instant] = completions.get(instant, 0) + 1
         recovery = record.get("recovery")
         if isinstance(recovery, dict) and recovery.get("cause") == "OPERATOR_INCOMPLETE":
             closed.add(int(recovery["request_seq"]))
@@ -815,7 +823,17 @@ def _exact(state_dir: Path, since: int, permitted: str | None = None) -> list[st
         )
     twice = {instant: n for instant, n in booked.items() if n > 1}
     if twice:
-        problems.append(f"settlements booked more than once in the log: {twice}")
+        problems.append(f"settlements recorded more than once in the log: {twice}")
+    repeated = {instant: n for instant, n in completions.items() if n > 1}
+    if repeated:
+        problems.append(f"torn settlements resolved more than once in the log: {repeated}")
+    # Every settlement the ledger holds is evidenced exactly once: a settled
+    # instant with no FUNDING record is a booking the journal never described,
+    # which is the P1 #2 defect this invariant exists to catch.
+    settled = json.loads((state_dir / "carry_ledger.json").read_text("utf-8"))["settled"]
+    unrecorded = sorted(set(settled) - set(booked))
+    if unrecorded:
+        problems.append(f"settlements the ledger holds with no FUNDING record: {unrecorded}")
     return problems
 
 
