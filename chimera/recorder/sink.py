@@ -614,7 +614,7 @@ class RawSink:
 
         try:
             manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise RecorderSinkError(f"could not read manifest {manifest_path}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise RecorderSinkError(f"{manifest_path}: expected a JSON object")
@@ -659,12 +659,14 @@ class RawSink:
             raise RecorderSinkError(f"could not read frozen raw {packed}: {exc}") from exc
         if compressed != raw.get("sha256_gz"):
             raise RecorderSinkError(f"{packed}: sha256_gz does not match the manifest")
-        ndjson_sha, ndjson_bytes, rows = _frozen_gzip_stats(packed_file)
+        ndjson_sha, size, record_bytes, rows = _frozen_gzip_stats(packed_file)
         if ndjson_sha != raw.get("sha256_ndjson"):
             raise RecorderSinkError(f"{packed}: sha256_ndjson does not match the manifest")
-        for field, measured in (("ndjson_bytes", ndjson_bytes), ("rows", rows)):
+        # A manifest rebuilt from a packed-only day counts bytes of nonblank
+        # records. Freezing from plain NDJSON records the full file size.
+        for field, measured in (("ndjson_bytes", (size, record_bytes)), ("rows", (rows,))):
             declared = raw.get(field)
-            if type(declared) is not int or measured != declared:
+            if type(declared) is not int or declared not in measured:
                 raise RecorderSinkError(f"{packed}: raw.{field} does not match the manifest")
         return manifest_path
 
@@ -1010,10 +1012,10 @@ def _sha256_of_gz(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _frozen_gzip_stats(path: Path) -> tuple[str, int, int]:
+def _frozen_gzip_stats(path: Path) -> tuple[str, int, int, int]:
     """Hash and count the immutable payload with one streaming decompression."""
     digest = hashlib.sha256()
-    size = rows = 0
+    size = record_bytes = rows = 0
     try:
         # GzipFile treats an empty input as EOF without checking for a member.
         with path.open("rb") as packed:
@@ -1024,7 +1026,8 @@ def _frozen_gzip_stats(path: Path) -> tuple[str, int, int]:
                     digest.update(line)
                     size += len(line)
                     if line.strip():
+                        record_bytes += len(line)
                         rows += 1
     except (OSError, EOFError, zlib.error) as exc:
         raise RecorderSinkError(f"could not decompress {path}: {exc}") from exc
-    return digest.hexdigest(), size, rows
+    return digest.hexdigest(), size, record_bytes, rows

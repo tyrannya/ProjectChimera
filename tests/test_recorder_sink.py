@@ -583,6 +583,25 @@ def test_frozen_raw_checks_manifest_counts(sink, field):
         sink.verify_frozen_day(DAY)
 
 
+def test_frozen_raw_accepts_legacy_packed_only_recovery(sink):
+    record = kline_event(minute_ms(0)).canonical_line()
+    packed = sink.gz_path(DAY)
+    packed.parent.mkdir(parents=True)
+    packed.write_bytes(gzip.compress(record + b" \t\n"))
+    path = sink.freeze_day(DAY)
+    assert json.loads(path.read_bytes())["raw"]["ndjson_bytes"] == len(record)
+    assert sink.verify_frozen_day(DAY) == path
+
+
+def test_frozen_raw_refuses_an_excessively_nested_manifest(sink):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    path.write_bytes(b"[" * 10_000 + b"]" * 10_000)
+
+    with pytest.raises(RecorderSinkError, match="could not read manifest"):
+        sink.verify_frozen_day(DAY)
+
+
 def test_frozen_raw_requires_a_gzip_member(sink):
     sink.append(kline_event(minute_ms(0)))
     path = sink.freeze_day(DAY)
