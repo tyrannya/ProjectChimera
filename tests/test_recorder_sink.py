@@ -571,6 +571,31 @@ def test_frozen_raw_refuses_broken_or_changed_gzip(sink, damage, update_gzip_che
         sink.verify_frozen_day(DAY)
 
 
+@pytest.mark.parametrize("field", ["rows", "ndjson_bytes"])
+def test_frozen_raw_checks_manifest_counts(sink, field):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    manifest = json.loads(path.read_bytes())
+    manifest["raw"][field] = 0
+    write_json_atomic(path, manifest)
+
+    with pytest.raises(RecorderSinkError, match=field):
+        sink.verify_frozen_day(DAY)
+
+
+def test_frozen_raw_requires_a_gzip_member(sink):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    manifest = json.loads(path.read_bytes())
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest["raw"].update(sha256_gz=empty, sha256_ndjson=empty, rows=0, ndjson_bytes=0)
+    write_json_atomic(path, manifest)
+    sink.gz_path(DAY).write_bytes(b"")
+
+    with pytest.raises(RecorderSinkError, match="gzip member"):
+        sink.verify_frozen_day(DAY)
+
+
 def test_frozen_raw_ignores_a_late_sidecar_that_changed_after_freezing(sink):
     sink.append(kline_event(minute_ms(0)))
     sink.append(kline_event(minute_ms(0, day=NEXT_DAY)))

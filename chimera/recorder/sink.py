@@ -659,8 +659,13 @@ class RawSink:
             raise RecorderSinkError(f"could not read frozen raw {packed}: {exc}") from exc
         if compressed != raw.get("sha256_gz"):
             raise RecorderSinkError(f"{packed}: sha256_gz does not match the manifest")
-        if _sha256_of_gz(packed_file) != raw.get("sha256_ndjson"):
+        ndjson_sha, ndjson_bytes, rows = _frozen_gzip_stats(packed_file)
+        if ndjson_sha != raw.get("sha256_ndjson"):
             raise RecorderSinkError(f"{packed}: sha256_ndjson does not match the manifest")
+        for field, measured in (("ndjson_bytes", ndjson_bytes), ("rows", rows)):
+            declared = raw.get(field)
+            if type(declared) is not int or measured != declared:
+                raise RecorderSinkError(f"{packed}: raw.{field} does not match the manifest")
         return manifest_path
 
     def freeze_day(self, day: str, *, provenance: Mapping[str, Any] | None = None) -> Path:
@@ -1003,3 +1008,23 @@ def _sha256_of_gz(path: Path) -> str:
     except (OSError, EOFError, zlib.error) as exc:
         raise RecorderSinkError(f"could not decompress {path}: {exc}") from exc
     return digest.hexdigest()
+
+
+def _frozen_gzip_stats(path: Path) -> tuple[str, int, int]:
+    """Hash and count the immutable payload with one streaming decompression."""
+    digest = hashlib.sha256()
+    size = rows = 0
+    try:
+        # GzipFile treats an empty input as EOF without checking for a member.
+        with path.open("rb") as packed:
+            if packed.peek(2)[:2] != b"\x1f\x8b":
+                raise RecorderSinkError(f"{path}: expected a gzip member")
+            with gzip.GzipFile(fileobj=packed) as handle:
+                for line in handle:
+                    digest.update(line)
+                    size += len(line)
+                    if line.strip():
+                        rows += 1
+    except (OSError, EOFError, zlib.error) as exc:
+        raise RecorderSinkError(f"could not decompress {path}: {exc}") from exc
+    return digest.hexdigest(), size, rows
