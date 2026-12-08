@@ -1898,6 +1898,41 @@ def restarted_spot_unfillable(where: Path, config, touch: int):
     return again
 
 
+def test_an_interrupted_touch_recovers_when_the_spot_close_is_missing(tmp_path, monkeypatch):
+    harness = held_over_the_instant(tmp_path)
+    spike_mark(harness, DUE)
+
+    def killed(*args, **kwargs):
+        raise RuntimeError("killed before the flatten")
+
+    monkeypatch.setattr(harness.runner.position, "emergency_reduce", killed)
+    with pytest.raises(RuntimeError, match="killed before"):
+        harness.runner.catch_up()
+    before = economics(harness.runner)
+    spot_held, perp_held = legs(harness.runner)
+    assert spot_held > 0 and perp_held > 0
+    harness.runner.log.close()
+
+    recovered = funding_world(tmp_path, through=DUE + 2, start=False)
+    shapes = window_through(DUE + 2)
+    shapes[f"spot:{DAY}"] = {**shapes[f"spot:{DAY}"], DUE: MinuteShape(present=False)}
+    recovered.feed.write_days([DAY], shapes=shapes)
+    settle_off_schedule(recovered, PAY, OFF_SCHEDULE_MS)
+
+    assert recovered.runner.start() is RunnerState.HALT
+    assert recovered.runner.halt_reason.startswith("liquidation_unfinished")
+    assert recovered.runner._interrupted_touch() == m(DUE)
+    assert legs(recovered.runner) == (spot_held, 0)
+    after = economics(recovered.runner)
+    assert after["fees"] > before["fees"]
+    assert after["last_equity"] == before["last_equity"]
+    assert recovered.runner.risk.state.equity == float(after["last_equity"])
+    halt = [r for r in recovered.records() if r["kind"] == "HALT"][-1]
+    assert halt["ledger_effect"]["fees"] == str(after["fees"])
+    assert halt["position_after"]["spot_qty"] == str(spot_held)
+    assert halt["position_after"]["perp_qty"] == "0"
+
+
 def restarted_both_unfillable(where: Path, config, touch: int, *, offset_ms: int = 0):
     """A new process over the live files: the touched minute's rows landed
     with NEITHER book -- both legs' reduce-only orders will be refused, both

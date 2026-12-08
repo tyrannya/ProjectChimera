@@ -600,13 +600,13 @@ touched" by exactly `Q * (mark - close)`, and the reverse on a minute below it.
     carries the new equity. A ledger that was never valued has no equity to
     repeat, and the block is then left out, as it is for a ledger that may not
     speak.
-  * **Known limitation, not part of R1-l.** A `flatten` whose last processed
-    minute is missing an entire spot or perpetual price row (not just the
-    mark) raises `TypeError` inside the reduction, because the fill reference
-    is a `None` close. It reproduces identically on `7316f22`. If the spot row
-    is the missing one the perpetual has already been flattened when the
-    exception escapes, and no completion record is written. It needs its own
-    reviewed change.
+  * If a minute is missing an entire price row, the reduction skips the leg
+    without its recorded close. The other leg can still reduce using its own
+    close and book. The ledger saves any costs incurred and retains its last
+    valued equity because the basis and identity require both closes.
+    Operator `flatten` records the resulting positions and costs. Recovery
+    of an interrupted liquidation records `liquidation_unfinished` if
+    either leg remains held.
 
 An eighth, about what a dispute does and does not cost. The carry ledger books
 each leg at its own level — the spot inventory at the spot leg's VWAP, the
