@@ -412,6 +412,34 @@ def test_the_whole_pipeline_runs_with_every_socket_call_denied(no_network, tmp_p
     assert no_network == [], f"the offline core reached for {no_network}"
 
 
+def test_verify_frozen_cli_uses_only_the_explicit_root(no_network, tmp_path, capsys):
+    from tests.recorder_synthetic import DAY, kline_event, minute_ms
+    from tools.recorder import EXIT_FAILED, EXIT_OK, main
+
+    root = tmp_path / "recorder-copy"
+    stream = "first.kline_1m"
+    with recorder.RawSink(root, stream) as sink:
+        sink.append(kline_event(minute_ms(0), stream=stream))
+        path = sink.freeze_day(DAY)
+        packed = sink.gz_path(DAY)
+
+    args = ["verify-frozen", "--stream", stream, "--day", DAY]
+    with pytest.raises(SystemExit) as missing_root:
+        main(args)
+    assert missing_root.value.code == 2
+    assert "--root" in capsys.readouterr().err
+
+    original = {file: file.read_bytes() for file in (path, packed)}
+    args.extend(["--root", str(root)])
+    assert main(args) == EXIT_OK
+    assert f"{stream} {DAY}" in capsys.readouterr().out
+    assert {file: file.read_bytes() for file in root.rglob("*") if file.is_file()} == original
+
+    assert main([*args, "--expected-contract-hash", "1" * 64]) == EXIT_FAILED
+    assert "contract hash" in capsys.readouterr().err
+    assert no_network == []
+
+
 def test_the_denial_fixture_would_actually_catch_a_connection(no_network):
     """Catches the fixture going blind, which would pass the test above vacuously."""
     with pytest.raises(AssertionError, match="called socket.create_connection"):

@@ -21,6 +21,7 @@ rather than against a return value:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 from pathlib import Path
 
@@ -459,10 +460,173 @@ def test_freezing_compresses_verifies_and_records_both_digests(root):
 
     assert gzip.decompress(packed.read_bytes()) == plain
     assert not (root / "raw" / UM_KLINE_1M / DAY / EVENTS_FILE).exists()
-    import hashlib
 
     assert manifest["raw"]["sha256_ndjson"] == hashlib.sha256(plain).hexdigest()
     assert manifest["raw"]["sha256_gz"] == hashlib.sha256(packed.read_bytes()).hexdigest()
+
+
+def test_frozen_raw_is_verified_by_stream_and_day(root):
+    first = RawSink(root, "first.kline_1m")
+    second = RawSink(root, "second.kline_1m")
+    for sink, symbol in ((first, "FIRSTUSDT"), (second, "SECONDUSDT")):
+        sink.append(kline_event(minute_ms(0), stream=sink.stream, symbol=symbol))
+        path = sink.freeze_day(DAY)
+        assert sink.verify_frozen_day(DAY) == path
+
+    first.manifest_path(DAY).write_bytes(second.manifest_path(DAY).read_bytes())
+    with pytest.raises(RecorderSinkError, match="stream"):
+        first.verify_frozen_day(DAY)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("manifest_schema", "unexpected"),
+        ("day", NEXT_DAY),
+        ("storage_layout_version", True),
+    ],
+)
+def test_frozen_raw_refuses_wrong_manifest_identity(sink, field, value):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    manifest = json.loads(path.read_bytes())
+    manifest[field] = value
+    write_json_atomic(path, manifest)
+
+    with pytest.raises(RecorderSinkError, match=field):
+        sink.verify_frozen_day(DAY)
+
+
+def test_frozen_raw_refuses_a_gzip_path_other_than_its_canonical_path(sink, tmp_path):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    manifest = json.loads(path.read_bytes())
+    alternate = tmp_path / "other.gz"
+    alternate.write_bytes(sink.gz_path(DAY).read_bytes())
+    manifest["raw"]["path"] = str(alternate)
+    write_json_atomic(path, manifest)
+
+    with pytest.raises(RecorderSinkError, match=r"raw\.path"):
+        sink.verify_frozen_day(DAY)
+
+
+def test_frozen_raw_refuses_a_gzip_symlink_outside_the_root(sink, tmp_path):
+    sink.append(kline_event(minute_ms(0)))
+    sink.freeze_day(DAY)
+    packed = sink.gz_path(DAY)
+    outside = tmp_path / "outside.gz"
+    packed.replace(outside)
+    try:
+        packed.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"file symlinks are unavailable: {exc}")
+
+    with pytest.raises(RecorderSinkError, match="inside"):
+        sink.verify_frozen_day(DAY)
+
+
+def test_frozen_raw_matches_the_expected_contract(sink, root):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    unbound = RawSink(root, UM_KLINE_1M)
+
+    assert (
+        unbound.verify_frozen_day(DAY, expected_contract_hash=CONTRACT.contract_hash) == path
+    )
+    wrong = "1" * 64
+    with pytest.raises(RecorderSinkError, match="contract hash"):
+        unbound.verify_frozen_day(DAY, expected_contract_hash=wrong)
+
+    manifest = json.loads(path.read_bytes())
+    manifest["contract"]["contract_id"] = "different"
+    write_json_atomic(path, manifest)
+    with pytest.raises(RecorderSinkError, match="contract provenance"):
+        sink.verify_frozen_day(DAY)
+
+
+@pytest.mark.parametrize(
+    ("damage", "update_gzip_checksum", "error"),
+    [
+        ("truncated", False, "sha256_gz"),
+        ("truncated", True, "decompress"),
+        ("recompressed", True, "sha256_ndjson"),
+    ],
+)
+def test_frozen_raw_refuses_broken_or_changed_gzip(sink, damage, update_gzip_checksum, error):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    packed = sink.gz_path(DAY)
+    if damage == "truncated":
+        bad = packed.read_bytes()[:-1]
+    else:
+        replacement = kline_event(minute_ms(0), close="60043.50").canonical_line()
+        bad = gzip.compress(replacement)
+    packed.write_bytes(bad)
+    if update_gzip_checksum:
+        manifest = json.loads(path.read_bytes())
+        manifest["raw"]["sha256_gz"] = hashlib.sha256(bad).hexdigest()
+        write_json_atomic(path, manifest)
+
+    with pytest.raises(RecorderSinkError, match=error):
+        sink.verify_frozen_day(DAY)
+
+
+@pytest.mark.parametrize("field", ["rows", "ndjson_bytes"])
+def test_frozen_raw_checks_manifest_counts(sink, field):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    manifest = json.loads(path.read_bytes())
+    manifest["raw"][field] = 0
+    write_json_atomic(path, manifest)
+
+    with pytest.raises(RecorderSinkError, match=field):
+        sink.verify_frozen_day(DAY)
+
+
+def test_frozen_raw_accepts_legacy_packed_only_recovery(sink):
+    record = kline_event(minute_ms(0)).canonical_line()
+    packed = sink.gz_path(DAY)
+    packed.parent.mkdir(parents=True)
+    packed.write_bytes(gzip.compress(record + b" \t\n"))
+    path = sink.freeze_day(DAY)
+    assert json.loads(path.read_bytes())["raw"]["ndjson_bytes"] == len(record)
+    assert sink.verify_frozen_day(DAY) == path
+
+
+def test_frozen_raw_refuses_an_excessively_nested_manifest(sink):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    path.write_bytes(b"[" * 10_000 + b"]" * 10_000)
+
+    with pytest.raises(RecorderSinkError, match="could not read manifest"):
+        sink.verify_frozen_day(DAY)
+
+
+def test_frozen_raw_requires_a_gzip_member(sink):
+    sink.append(kline_event(minute_ms(0)))
+    path = sink.freeze_day(DAY)
+    manifest = json.loads(path.read_bytes())
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest["raw"].update(sha256_gz=empty, sha256_ndjson=empty, rows=0, ndjson_bytes=0)
+    write_json_atomic(path, manifest)
+    sink.gz_path(DAY).write_bytes(b"")
+
+    with pytest.raises(RecorderSinkError, match="gzip member"):
+        sink.verify_frozen_day(DAY)
+
+
+def test_frozen_raw_ignores_a_late_sidecar_that_changed_after_freezing(sink):
+    sink.append(kline_event(minute_ms(0)))
+    sink.append(kline_event(minute_ms(0, day=NEXT_DAY)))
+    sink.append(kline_event(minute_ms(1)))
+    path = sink.freeze_day(DAY)
+    recorded_late = json.loads(path.read_bytes())["late"]
+    late = sink.late_path(DAY)
+    assert recorded_late["sha256"] == hashlib.sha256(late.read_bytes()).hexdigest()
+
+    assert sink.append(kline_event(minute_ms(2))).outcome is AppendOutcome.LATE
+    assert recorded_late["sha256"] != hashlib.sha256(late.read_bytes()).hexdigest()
+    assert sink.verify_frozen_day(DAY) == path
 
 
 def test_the_compressed_bytes_do_not_carry_a_timestamp_or_a_file_name(root):
