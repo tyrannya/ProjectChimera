@@ -8,7 +8,7 @@ import pytest
 
 from chimera.demo.decision_log import RecordKind, verify_log
 from chimera.demo.runner import RecoveryCause, RunnerError, RunnerState
-from tests.demo_harness import DAY, NEXT_DAY, build
+from tests.demo_harness import DAY, NEXT_DAY, build, campaign_config
 
 
 def _journal(harness):
@@ -118,3 +118,102 @@ def test_restart_before_first_state_save_with_only_startup_records(tmp_path, mon
     restarted = build(tmp_path, config=initial.runner.config)
     assert restarted.runner.state is RunnerState.READY
     assert restarted.runner.state_path.is_file()
+
+
+@pytest.mark.parametrize("interrupted_kind", [RecordKind.STARTUP, RecordKind.RECOVERY])
+@pytest.mark.parametrize("torn_retry", [False, True])
+def test_retry_of_an_interrupted_recovery_adopts_completed_minutes(
+    tmp_path, monkeypatch, interrupted_kind, torn_retry
+):
+    class ProcessStopped(BaseException):
+        pass
+
+    days = (DAY, NEXT_DAY)
+    harness = build(tmp_path, days=days)
+    last_minute = harness.first_minute_ms() + 1439 * 60_000
+    harness.run(1, start=last_minute)
+    state = harness.runner.state_path
+    checkpoint = state.read_bytes()
+    harness.run(2, start=last_minute + 60_000)
+    committed = harness.records()
+    harness.runner.log.close()
+    state.write_bytes(checkpoint)
+
+    retry = build(tmp_path, config=harness.runner.config, days=days, start=False)
+    append = retry.runner._append
+
+    def interrupt_after_append(kind, minute_ns, payload):
+        record_hash = append(kind, minute_ns, payload)
+        if kind is interrupted_kind:
+            raise ProcessStopped
+        return record_hash
+
+    monkeypatch.setattr(retry.runner, "_append", interrupt_after_append)
+    with pytest.raises(ProcessStopped):
+        retry.runner.start()
+    assert state.read_bytes() == checkpoint
+    retry.runner.log.close()
+    if torn_retry:
+        day = sorted(_journal(retry).glob("*.ndjson"))[-1]
+        with day.open("ab") as handle:
+            handle.write(b'{"kind":"STARTUP"')
+
+    restarted = build(tmp_path, config=harness.runner.config, days=days)
+    assert restarted.runner.state is RunnerState.READY
+    final = last_minute + 120_000
+    adopted = restarted.runner.cursor.last_minute_processed
+    assert restarted.runner.catch_up(now_ms=final) == []
+    assert adopted == final
+    actual = restarted.records()
+    expected_decisions = [row for row in committed if row["kind"] == "DECISION"]
+    assert [row for row in actual if row["kind"] == "DECISION"] == expected_decisions
+    last_recovery = [row["recovery"] for row in actual if "recovery" in row][-1]
+    assert last_recovery["evidence_excluded_minute"] not in {
+        row["minute"] for row in expected_decisions
+    }
+
+
+def test_restart_after_flatten_does_not_repeat_committed_decisions(tmp_path):
+    harness = build(tmp_path)
+    first = harness.first_minute_ms()
+    harness.run(1, start=first)
+    state = harness.runner.state_path
+    checkpoint = state.read_bytes()
+    harness.run(2, start=first + 60_000)
+    harness.runner.flatten("synthetic operator close after committed decisions")
+    committed = harness.records()
+    harness.runner.log.close()
+    state.write_bytes(checkpoint)
+
+    restarted = build(tmp_path, config=harness.runner.config)
+    assert restarted.runner.state is RunnerState.READY
+    assert restarted.runner.cursor.last_minute_processed == first + 120_000
+    assert restarted.runner.catch_up(now_ms=first + 120_000) == []
+    assert restarted.runner.position.leg("spot").is_flat
+    assert restarted.runner.position.leg("perp").is_flat
+    assert restarted.records()[: len(committed)] == committed
+
+
+def test_reconciliation_in_a_lagging_suffix_keeps_its_schedule(tmp_path):
+    config = campaign_config(tmp_path / "state", runner={"reconcile_every_minutes": 3})
+    harness = build(tmp_path, config=config)
+    first = harness.first_minute_ms()
+    harness.run(1, start=first)
+    state = harness.runner.state_path
+    checkpoint = state.read_bytes()
+    harness.run(4, start=first + 60_000)
+    scheduled = [row for row in harness.records() if row["kind"] == "RECONCILIATION"]
+    assert harness.records()[-1]["kind"] == "DECISION"
+    assert harness.runner.last_reconcile_minute_ms == first + 180_000
+    harness.runner.log.close()
+    state.write_bytes(checkpoint)
+
+    restarted = build(tmp_path, config=config)
+    assert restarted.runner.state is RunnerState.READY
+    assert restarted.runner.last_reconcile_minute_ms == first + 180_000
+    restarted.run(1, start=first + 300_000)
+    assert [row for row in restarted.records() if row["kind"] == "RECONCILIATION"] == scheduled
+    restarted.run(1, start=first + 360_000)
+    reconciliations = [row for row in restarted.records() if row["kind"] == "RECONCILIATION"]
+    assert reconciliations[:-1] == scheduled
+    assert reconciliations[-1]["reconciliation"]["trigger"] == "periodic"
