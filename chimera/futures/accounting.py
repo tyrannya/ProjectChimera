@@ -179,12 +179,12 @@ class Ledger:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Ledger":
         return cls(
-            trading_fees=Decimal(str(data.get("trading_fees", "0"))),
-            funding_paid=Decimal(str(data.get("funding_paid", "0"))),
-            funding_received=Decimal(str(data.get("funding_received", "0"))),
-            realised_pnl=Decimal(str(data.get("realised_pnl", "0"))),
-            turnover=Decimal(str(data.get("turnover", "0"))),
-            applied_funding=[str(s) for s in data.get("applied_funding", [])],
+            trading_fees=Decimal(str(data["trading_fees"])),
+            funding_paid=Decimal(str(data["funding_paid"])),
+            funding_received=Decimal(str(data["funding_received"])),
+            realised_pnl=Decimal(str(data["realised_pnl"])),
+            turnover=Decimal(str(data["turnover"])),
+            applied_funding=[str(s) for s in data["applied_funding"]],
         )
 
 
