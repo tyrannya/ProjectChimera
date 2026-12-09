@@ -363,6 +363,8 @@ class _Recovery:
     #: Whether that minute's finishing record precedes the tail (R1-f's stall
     #: tick appends after it). See `DemoRunner._last_record_minute`.
     committed_minute_decided: bool = False
+    completed_suffix_minute_ms: int | None = None
+    reconciled_suffix_minute_ms: int | None = None
     #: Canonical R1-c's finding, when this recovery is one. `record_block()` on
     #: `chimera.demo.risk_continuity.RiskContinuity` builds it, and it rides
     #: INSIDE the `recovery` block rather than in a `risk` one: section 9.1's
@@ -671,8 +673,16 @@ class DemoRunner:
     def start(self, *, now_ns: int | None = None, allow_dirty: bool = False) -> RunnerState:
         """Run the three states before the tick loop. Returns where it stopped."""
         self._enter(RunnerState.STARTUP)
+        verification = verify_log(self.state_dir / LOG_DIR_NAME)
+        journal_problem = self._journal_anchor_problem(verification)
+        if journal_problem is not None:
+            # A normal HALT appends and saves a new head. Here the original
+            # journal and state must survive unchanged for the next inspection.
+            self.halt_reason = journal_problem
+            logger.critical("Runner HALTED: %s", journal_problem)
+            return self._enter(RunnerState.HALT)
         # R1-i: the emergency reserve exists before anything that can fail.
-        # First, because every write below -- a torn-tail repair, a seeded
+        # Before the first write, because a torn-tail repair, a seeded
         # equity, the STARTUP record -- is one that can meet a full disk.
         self._arm_emergency()
         # R1-i: the decision clock never starts behind the committed log tail.
@@ -684,7 +694,6 @@ class DemoRunner:
         # the clock backwards. The tail is read from a VERIFIED log only: a
         # forged one is not a source of time (`start()` refuses it below, and
         # nothing is appended to it).
-        verification = verify_log(self.state_dir / LOG_DIR_NAME)
         tail_ns = None if verification.is_forged else verification.last_runner_now_ns
         if now_ns is not None:
             self.clock.observe(int(now_ns))
@@ -1644,6 +1653,29 @@ class DemoRunner:
     # ------------------------------------------------------------------
     # section 9.3: what a crash left behind, and what may be done about it
     # ------------------------------------------------------------------
+    def _journal_anchor_problem(self, verification: ChainVerification) -> str | None:
+        """Check continuity before repairing a torn tail or opening a writer."""
+        if verification.is_forged:
+            return None  # The existing log-forgery refusal handles this case.
+        anchor = self.last_record_hash
+        if anchor:
+            if anchor == verification.last_record_hash or any(
+                record["record_hash"] == anchor for record in self._log_records()
+            ):
+                return None
+            return (
+                f"journal_anchor_mismatch: runner_state.json names {anchor}, which is "
+                "absent from the verified journal prefix"
+            )
+        if self.cursor.last_minute_processed is not None or any(
+            record["kind"] in self._FINISHING_KINDS for record in self._log_records()
+        ):
+            return (
+                "runner_state_unanchored: runner_state.json has no saved journal anchor "
+                "for completed minutes"
+            )
+        return None
+
     def _triage_log(self, verification: ChainVerification | None = None) -> "_Recovery | None":
         """What a crash left behind, decided BEFORE anything is appended.
 
@@ -1721,8 +1753,7 @@ class DemoRunner:
             cause = RecoveryCause.LOG_AHEAD_OF_STATE
             detail = (
                 f"the log's tail is {tail} and the runner state names {persisted_head}. "
-                "The record was committed and the state file naming it was not, so the "
-                "log is one record ahead of the state"
+                "The saved head is in the verified chain, so the log is ahead of the state"
             )
         elif cause is None:
             behind = self._state_ahead_of_log()
@@ -1736,6 +1767,23 @@ class DemoRunner:
         if cause is None:
             return None
         committed = self._last_record_minute()
+        completed = None
+        reconciled = None
+        if (
+            cause in (RecoveryCause.LOG_AHEAD_OF_STATE, RecoveryCause.TORN_TAIL)
+            and persisted_head
+            and persisted_head != tail
+        ):
+            completed, reconciled = self._recoverable_suffix(persisted_head)
+        if completed is not None and (
+            committed is None
+            or committed[1] not in self._FINISHING_KINDS | self._MID_MINUTE_KINDS
+        ):
+            # A failed restart can leave operational records after the last
+            # completed minute while the persisted cursor still lags it.
+            processed = self.cursor.last_minute_processed
+            if processed is None or completed[0] > processed:
+                committed = completed[0], completed[1], True
         return _Recovery(
             cause=cause,
             reason=detail,
@@ -1748,6 +1796,8 @@ class DemoRunner:
             committed_minute_ms=None if committed is None else committed[0],
             committed_minute_kind="" if committed is None else committed[1],
             committed_minute_decided=False if committed is None else committed[2],
+            completed_suffix_minute_ms=None if completed is None else completed[0],
+            reconciled_suffix_minute_ms=reconciled,
         )
 
     def _ledger_state_complaint(self) -> str:
@@ -1915,6 +1965,29 @@ class DemoRunner:
         stamp, kind, decided = newest
         return int(datetime.fromisoformat(stamp).timestamp() * 1000), kind, decided
 
+    def _recoverable_suffix(self, anchor: str) -> tuple[tuple[int, str] | None, int | None]:
+        """Find completed minutes and reconciliation after the verified saved head."""
+        past_anchor = False
+        completed: tuple[int, str] | None = None
+        reconciled: int | None = None
+        for record in self._log_records():
+            if not past_anchor:
+                past_anchor = record["record_hash"] == anchor
+                continue
+            minute = record.get("minute")
+            if not isinstance(minute, str) or not minute:
+                continue
+            kind = record["kind"]
+            if kind in self._FINISHING_KINDS:
+                ms = int(datetime.fromisoformat(minute).timestamp() * 1000)
+                if completed is None or ms > completed[0]:
+                    completed = ms, kind
+            elif kind == RecordKind.RECONCILIATION.value:
+                ms = int(datetime.fromisoformat(minute).timestamp() * 1000)
+                if reconciled is None or ms > reconciled:
+                    reconciled = ms
+        return completed, reconciled
+
     #: The kinds that finish a minute: its last word, written once it is decided.
     _FINISHING_KINDS = frozenset(
         {
@@ -1995,6 +2068,13 @@ class DemoRunner:
         """Section 9.3's RECOVERY record, written once the log is appendable."""
         if triage.adopted_head:
             self.last_record_hash = triage.adopted_head
+        if (
+            triage.cause is RecoveryCause.TORN_TAIL
+            and triage.completed_suffix_minute_ms is not None
+        ):
+            # Repair removed only the torn bytes. The earlier completed minute
+            # still belongs to the verified prefix and must not run again.
+            self.cursor.mark_processed(triage.completed_suffix_minute_ms)
         affected = self._affected_minute_ms(triage)
         # Whether the tail FINISHED its minute decides what may be claimed about
         # it. A DECISION (or INCOMPLETE_STATE, or SKIPPED_STALE) is the minute's
@@ -2028,6 +2108,11 @@ class DemoRunner:
             self.last_reconcile_minute_ms is None or affected > self.last_reconcile_minute_ms
         ):
             self.last_reconcile_minute_ms = affected
+        reconciled = triage.reconciled_suffix_minute_ms
+        if reconciled is not None and (
+            self.last_reconcile_minute_ms is None or reconciled > self.last_reconcile_minute_ms
+        ):
+            self.last_reconcile_minute_ms = reconciled
         if affected is not None and (
             adopted_reconciliation
             or (triage.cause is RecoveryCause.LOG_AHEAD_OF_STATE and minute_record)
