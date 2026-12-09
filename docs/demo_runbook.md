@@ -835,11 +835,15 @@ sudo systemctl start chimera-demo
 `status` prints `last_minute_processed` and `last_record_hash`, which is what
 the next start will continue from.
 
-**Do not delete `runner_state.json` from the state directory to "clean" a restart.** The
-runner refuses an unreadable state file rather than starting from an empty
-cursor, and starting from an empty cursor would reprocess minutes that already
-have records — two records for one minute, in an append-only log that cannot
-withdraw either.
+**Do not delete `runner_state.json` from the state directory to "clean" a restart.**
+Startup requires its saved hash to match a record in the verified journal prefix.
+A crash can leave the journal several records ahead of that hash. If the hash is
+absent from the journal, startup reports `journal_anchor_mismatch`. If the journal
+has completed minutes but the state supplies no anchor, startup reports
+`runner_state_unanchored`. Both refusals preserve the state and journal for
+inspection. Restore a verified, matched copy of the state and journal before
+retrying. A first-start interruption that left only `STARTUP` and no state may
+restart normally.
 
 ### What a restart does to Aegis's equity
 

@@ -671,8 +671,16 @@ class DemoRunner:
     def start(self, *, now_ns: int | None = None, allow_dirty: bool = False) -> RunnerState:
         """Run the three states before the tick loop. Returns where it stopped."""
         self._enter(RunnerState.STARTUP)
+        verification = verify_log(self.state_dir / LOG_DIR_NAME)
+        journal_problem = self._journal_anchor_problem(verification)
+        if journal_problem is not None:
+            # A normal HALT appends and saves a new head. Here the original
+            # journal and state must survive unchanged for the next inspection.
+            self.halt_reason = journal_problem
+            logger.critical("Runner HALTED: %s", journal_problem)
+            return self._enter(RunnerState.HALT)
         # R1-i: the emergency reserve exists before anything that can fail.
-        # First, because every write below -- a torn-tail repair, a seeded
+        # Before the first write, because a torn-tail repair, a seeded
         # equity, the STARTUP record -- is one that can meet a full disk.
         self._arm_emergency()
         # R1-i: the decision clock never starts behind the committed log tail.
@@ -684,7 +692,6 @@ class DemoRunner:
         # the clock backwards. The tail is read from a VERIFIED log only: a
         # forged one is not a source of time (`start()` refuses it below, and
         # nothing is appended to it).
-        verification = verify_log(self.state_dir / LOG_DIR_NAME)
         tail_ns = None if verification.is_forged else verification.last_runner_now_ns
         if now_ns is not None:
             self.clock.observe(int(now_ns))
@@ -1644,6 +1651,29 @@ class DemoRunner:
     # ------------------------------------------------------------------
     # section 9.3: what a crash left behind, and what may be done about it
     # ------------------------------------------------------------------
+    def _journal_anchor_problem(self, verification: ChainVerification) -> str | None:
+        """Check continuity before repairing a torn tail or opening a writer."""
+        if verification.is_forged:
+            return None  # The existing log-forgery refusal handles this case.
+        anchor = self.last_record_hash
+        if anchor:
+            if anchor == verification.last_record_hash or any(
+                record["record_hash"] == anchor for record in self._log_records()
+            ):
+                return None
+            return (
+                f"journal_anchor_mismatch: runner_state.json names {anchor}, which is "
+                "absent from the verified journal prefix"
+            )
+        if self.cursor.last_minute_processed is not None or any(
+            record["kind"] in self._FINISHING_KINDS for record in self._log_records()
+        ):
+            return (
+                "runner_state_unanchored: runner_state.json has no saved journal anchor "
+                "for completed minutes"
+            )
+        return None
+
     def _triage_log(self, verification: ChainVerification | None = None) -> "_Recovery | None":
         """What a crash left behind, decided BEFORE anything is appended.
 
@@ -1721,8 +1751,7 @@ class DemoRunner:
             cause = RecoveryCause.LOG_AHEAD_OF_STATE
             detail = (
                 f"the log's tail is {tail} and the runner state names {persisted_head}. "
-                "The record was committed and the state file naming it was not, so the "
-                "log is one record ahead of the state"
+                "The saved head is in the verified chain, so the log is ahead of the state"
             )
         elif cause is None:
             behind = self._state_ahead_of_log()
