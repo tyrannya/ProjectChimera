@@ -64,6 +64,7 @@ import json
 import os
 import secrets
 import time
+import zlib
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -587,6 +588,88 @@ class RawSink:
         return self._recover_file(path, target, force=True)
 
     # --- freezing ---------------------------------------------------------
+    def verify_frozen_day(
+        self, day: str, *, expected_contract_hash: str | None = None
+    ) -> Path:
+        """Verify the manifest and immutable gzip for one UTC day and return the manifest path.
+
+        The late sidecar can grow after freezing, so only the frozen raw payload
+        is verified. Supply a contract or its hash to verify the recording's identity.
+        """
+        require_day(day)
+        manifest_path = self.manifest_path(day)
+        packed = self.gz_path(day)
+        try:
+            root = self.root.resolve()
+            manifest_file = manifest_path.resolve()
+            packed_file = packed.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise RecorderSinkError(
+                f"could not resolve paths for {manifest_path}: {exc}"
+            ) from exc
+        if not all(path.is_relative_to(root) for path in (manifest_file, packed_file)):
+            raise RecorderSinkError(
+                f"{manifest_path}: frozen raw paths must stay inside {root}"
+            )
+
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise RecorderSinkError(f"could not read manifest {manifest_path}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise RecorderSinkError(f"{manifest_path}: expected a JSON object")
+
+        identity = {
+            "manifest_schema": DAY_MANIFEST_SCHEMA,
+            "stream": self.stream,
+            "day": day,
+            "storage_layout_version": STORAGE_LAYOUT_VERSION,
+        }
+        for field, expected in identity.items():
+            value = manifest.get(field)
+            if type(value) is not type(expected) or value != expected:
+                raise RecorderSinkError(f"{manifest_path}: {field} must be {expected!r}")
+
+        raw = manifest.get("raw")
+        relative = _relative(self.root, packed)
+        if not isinstance(raw, dict) or raw.get("path") != relative:
+            raise RecorderSinkError(f"{manifest_path}: raw.path must be {relative!r}")
+
+        contract = manifest.get("contract")
+        if self.contract is not None and contract != self.contract.provenance():
+            raise RecorderSinkError(f"{manifest_path}: contract provenance does not match")
+        if expected_contract_hash is not None:
+            if (
+                not isinstance(expected_contract_hash, str)
+                or len(expected_contract_hash) != 64
+                or set(expected_contract_hash) - set("0123456789abcdef")
+            ):
+                raise RecorderSinkError(
+                    "expected contract hash must be 64 lowercase hex digits"
+                )
+            if (
+                not isinstance(contract, dict)
+                or contract.get("contract_hash") != expected_contract_hash
+            ):
+                raise RecorderSinkError(f"{manifest_path}: contract hash does not match")
+
+        try:
+            compressed = _sha256_file(packed_file)
+        except OSError as exc:
+            raise RecorderSinkError(f"could not read frozen raw {packed}: {exc}") from exc
+        if compressed != raw.get("sha256_gz"):
+            raise RecorderSinkError(f"{packed}: sha256_gz does not match the manifest")
+        ndjson_sha, size, record_bytes, rows = _frozen_gzip_stats(packed_file)
+        if ndjson_sha != raw.get("sha256_ndjson"):
+            raise RecorderSinkError(f"{packed}: sha256_ndjson does not match the manifest")
+        # A manifest rebuilt from a packed-only day counts bytes of nonblank
+        # records. Freezing from plain NDJSON records the full file size.
+        for field, measured in (("ndjson_bytes", (size, record_bytes)), ("rows", (rows,))):
+            declared = raw.get(field)
+            if type(declared) is not int or declared not in measured:
+                raise RecorderSinkError(f"{packed}: raw.{field} does not match the manifest")
+        return manifest_path
+
     def freeze_day(self, day: str, *, provenance: Mapping[str, Any] | None = None) -> Path:
         """Close a day for ever: verify, compress, checksum, and write the manifest.
 
@@ -924,6 +1007,27 @@ def _sha256_of_gz(path: Path) -> str:
                 if not chunk:
                     break
                 digest.update(chunk)
-    except OSError as exc:
-        raise RecorderSinkError(f"could not read {path}: {exc}") from exc
+    except (OSError, EOFError, zlib.error) as exc:
+        raise RecorderSinkError(f"could not decompress {path}: {exc}") from exc
     return digest.hexdigest()
+
+
+def _frozen_gzip_stats(path: Path) -> tuple[str, int, int, int]:
+    """Hash and count the immutable payload with one streaming decompression."""
+    digest = hashlib.sha256()
+    size = record_bytes = rows = 0
+    try:
+        # GzipFile treats an empty input as EOF without checking for a member.
+        with path.open("rb") as packed:
+            if packed.peek(2)[:2] != b"\x1f\x8b":
+                raise RecorderSinkError(f"{path}: expected a gzip member")
+            with gzip.GzipFile(fileobj=packed) as handle:
+                for line in handle:
+                    digest.update(line)
+                    size += len(line)
+                    if line.strip():
+                        record_bytes += len(line)
+                        rows += 1
+    except (OSError, EOFError, zlib.error) as exc:
+        raise RecorderSinkError(f"could not decompress {path}: {exc}") from exc
+    return digest.hexdigest(), size, record_bytes, rows

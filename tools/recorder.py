@@ -1,10 +1,7 @@
-"""Command line for the prospective recorder: ``run`` and ``status``.
+"""Command line for collecting and inspecting recorder data.
 
-Two commands, and deliberately only two.
-
-``run`` starts the collector against the public Binance market-data endpoints
-and writes under a storage root you name. ``status`` reads what is already on
-disk and prints it; it opens no socket, starts no task and writes no file.
+Run collects public Binance market data. Status reports what is on disk.
+Verify-frozen checks one immutable raw stream/day from an explicit local copy.
 
 **What is not here, and why.** Section 12.3 sketches a longer-term CLI with
 ``reconcile``, ``coverage``, ``verify-day`` and ``freeze-day``. Those belong to
@@ -17,8 +14,7 @@ the help text is that coverage can be computed. It cannot, yet.
 **Nothing here starts a prospective clock.** The committed gen3 contract carries
 ``prospective_from: null`` and this tool never writes it. Every minute recorded
 by ``run`` is engineering data until that boundary is committed in a reviewed
-pull request, and both commands say so in their output rather than leaving it to
-be inferred.
+pull request. Run and status both report that boundary.
 
 **No credentials.** The recorder reads public market data. This module reads no
 environment variable holding a secret, takes no key argument, and passes none to
@@ -35,7 +31,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from chimera.recorder.contract import (
     GEN3_CONTRACT_ID,
@@ -44,7 +40,10 @@ from chimera.recorder.contract import (
     load_recorder_contract,
 )
 from chimera.recorder.health import RecorderHealthError, read_status
-from chimera.recorder.service import RecorderService, RecorderServiceError, build_service
+from chimera.recorder.sink import RawSink, RecorderSinkError
+
+if TYPE_CHECKING:
+    from chimera.recorder.service import RecorderService
 
 logger = logging.getLogger("chimera.recorder")
 
@@ -133,6 +132,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     status.add_argument("--json", action="store_true", help="print the report as JSON")
+
+    verify = commands.add_parser(
+        "verify-frozen", help="verify one frozen raw stream-day from a local copy"
+    )
+    verify.add_argument(
+        "--root", type=Path, required=True, help="copied recorder storage root"
+    )
+    verify.add_argument("--stream", required=True, help="stream id, such as um.kline_1m")
+    verify.add_argument("--day", required=True, help="UTC day in YYYY-MM-DD format")
+    verify.add_argument("--expected-contract-hash", help="expected contract SHA-256")
     return parser
 
 
@@ -164,6 +173,19 @@ def _source_revision() -> str | None:
     if not revision:
         return None
     return f"{revision}{'+dirty' if identity.get('dirty') else ''}"
+
+
+def command_verify_frozen(args: argparse.Namespace) -> int:
+    try:
+        sink = RawSink(args.root, args.stream)
+        manifest = sink.verify_frozen_day(
+            args.day, expected_contract_hash=args.expected_contract_hash
+        )
+    except RecorderSinkError as exc:
+        print(f"frozen raw verification failed: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    print(f"verified frozen raw {args.stream} {args.day}: {manifest}")
+    return EXIT_OK
 
 
 def command_status(args: argparse.Namespace) -> int:
@@ -219,6 +241,8 @@ def _print_status(report: dict[str, Any]) -> None:
 
 
 def command_run(args: argparse.Namespace) -> int:
+    from chimera.recorder.service import RecorderServiceError, build_service
+
     contract = _load(args.contract)
     if args.metrics_port is not None:
         from chimera.metrics import serve_metrics
@@ -290,6 +314,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    if args.command == "verify-frozen":
+        return command_verify_frozen(args)
     if args.command == "status":
         return command_status(args)
     if args.command == "run":
