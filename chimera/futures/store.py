@@ -115,6 +115,9 @@ class FuturesState:
                 f"persisted futures state declares schema {schema!r}, not {STORE_SCHEMA!r}. "
                 "A state file this build cannot read is not a state file it may guess at."
             )
+        ledger = data["ledger"]
+        if not isinstance(ledger, Mapping):
+            raise StoreError("persisted futures accounting ledger must be a JSON object")
         return cls(
             positions={
                 s: Position.from_dict(p) for s, p in dict(data.get("positions", {})).items()
@@ -122,7 +125,7 @@ class FuturesState:
             orders={
                 k: OrderRecord.from_dict(o) for k, o in dict(data.get("orders", {})).items()
             },
-            ledger=Ledger.from_dict(data.get("ledger", {})),
+            ledger=Ledger.from_dict(ledger),
             flatten_reasons=[dict(r) for r in data.get("flatten_reasons", [])],
             disputed={str(k): str(v) for k, v in dict(data.get("disputed", {})).items()},
             bootstrapped=bool(data.get("bootstrapped", False)),
