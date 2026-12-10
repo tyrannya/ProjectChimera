@@ -803,6 +803,9 @@ class FeedCursor:
                     ages[name] = max(0, int(now_ns) - (record.minute_ns + MINUTE_NS))
 
         settlement = self.last_settlement_at_or_before(minute_open_ms)
+        next_funding_time = (
+            perp.value("next_funding_time_ms") if perp is not None else None
+        )
         return MarketState(
             minute_ns=minute_ns,
             minute=minute_iso,
@@ -821,8 +824,8 @@ class FeedCursor:
                 _decimal(settlement.get("funding_rate")) if settlement else None
             ),
             next_funding_time_ms=(
-                int(perp.value("next_funding_time_ms"))
-                if perp is not None and perp.value("next_funding_time_ms") is not None
+                int(next_funding_time)
+                if next_funding_time is not None and not pd.isna(next_funding_time)
                 else None
             ),
             funding_rate_current=funding_current,
