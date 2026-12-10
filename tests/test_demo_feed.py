@@ -204,6 +204,117 @@ def test_a_state_carries_the_next_funding_time(tmp_path, contract, written):
     assert state.next_funding_time_ms > cursor.next_minute_ms()
 
 
+def _write_normalized_funding_minutes(root, contract, *, scheduled_time_ms):
+    """Write production-normalized rows with optional mark history."""
+    import pandas as pd
+
+    from chimera.recorder.normalize import (
+        BookMinute,
+        KlineMinute,
+        MarkMinute,
+        MinuteNormalizer,
+        MinuteRecord as RecorderMinuteRecord,
+    )
+
+    first = 1_796_860_800_000
+    day = FeedCursor.day_of(first)
+
+    def record(market, minute_open_ms, next_funding_ms=None):
+        close = 30_000.0 if market == "spot" else 30_030.0
+        kline = KlineMinute(
+            source="fixture",
+            close_ms=minute_open_ms + 59_999,
+            open=close,
+            high=close + 1,
+            low=close - 1,
+            close=close,
+            volume=1.0,
+            trades=1,
+            taker_buy_base=0.5,
+            taker_buy_quote=close * 0.5,
+        )
+        mark = None
+        if market == "um" and next_funding_ms is not None:
+            mark = MarkMinute(
+                open=close,
+                high=close,
+                low=close,
+                close=close,
+                index_open=close,
+                index_high=close,
+                index_low=close,
+                index_close=close,
+                events=1,
+                funding_rate=0.0001,
+                next_funding_ms=next_funding_ms,
+            )
+        return RecorderMinuteRecord(
+            minute_open_ms=minute_open_ms,
+            kline=kline,
+            mark=mark,
+            book=BookMinute(
+                bid=close - 0.5,
+                bid_qty=1.0,
+                ask=close + 0.5,
+                ask_qty=1.0,
+                update_id=minute_open_ms,
+                canonical_ms=minute_open_ms + 59_999,
+                time_basis="event",
+            ),
+        )
+
+    normalizer = MinuteNormalizer(root, contract)
+    um_records = [
+        record("um", first, scheduled_time_ms),
+        record("um", first + 60_000),
+    ]
+    spot_records = [record("spot", first), record("spot", first + 60_000)]
+    missing = [first + slot * 60_000 for slot in range(2, 1440)]
+    normalizer.write_day("um", day, (um_records, missing, (), {}))
+    normalizer.write_day("spot", day, (spot_records, missing, (), {}))
+    # Assert the fixture exercises the recorder's nullable on-disk integer, not
+    # a Python-only sentinel or a mocked MinuteRecord.
+    parquet = normalizer.parquet_path("um", day)
+    frame = pd.read_parquet(parquet)
+    assert str(frame["next_funding_time_ms"].dtype) == "Int64"
+    assert frame["next_funding_time_ms"].iloc[1] is pd.NA
+    return first
+
+
+def test_missing_nullable_funding_announcement_is_incomplete_not_unreadable(
+    tmp_path, contract
+):
+    first = _write_normalized_funding_minutes(tmp_path, contract, scheduled_time_ms=None)
+    cursor = FeedCursor(tmp_path, contract)
+
+    assert cursor.next_minute_ms() == first == 1_796_860_800_000
+    assert cursor.funding_pending(first) is None
+
+    state = cursor.state_for(first)
+    assert not state.complete
+    assert "um_mark" in state.missing
+    assert state.next_funding_time_ms is None
+
+
+def test_nullable_later_row_preserves_exact_announcement_and_chronological_deferral(
+    tmp_path, contract
+):
+    scheduled = 1_796_860_860_000
+    first = _write_normalized_funding_minutes(tmp_path, contract, scheduled_time_ms=scheduled)
+    cursor = FeedCursor(tmp_path, contract)
+
+    first_state = cursor.state_for(first)
+    assert first_state.complete
+    assert first_state.next_funding_time_ms == scheduled
+    assert type(first_state.next_funding_time_ms) is int
+
+    later = first + 60_000
+    later_state = cursor.state_for(later)
+    assert not later_state.complete
+    assert later_state.next_funding_time_ms is None
+    assert cursor.funding_pending(later) == scheduled
+
+
 # --- refusal ---------------------------------------------------------------
 def test_a_day_whose_columns_are_not_the_recorders_is_refused(tmp_path, contract, written):
     import pandas as pd
