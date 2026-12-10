@@ -803,9 +803,7 @@ class FeedCursor:
                     ages[name] = max(0, int(now_ns) - (record.minute_ns + MINUTE_NS))
 
         settlement = self.last_settlement_at_or_before(minute_open_ms)
-        next_funding_time = (
-            perp.value("next_funding_time_ms") if perp is not None else None
-        )
+        next_funding_time = perp.value("next_funding_time_ms") if perp is not None else None
         return MarketState(
             minute_ns=minute_ns,
             minute=minute_iso,

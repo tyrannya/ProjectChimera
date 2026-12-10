@@ -300,9 +300,7 @@ def test_nullable_later_row_preserves_exact_announcement_and_chronological_defer
     tmp_path, contract
 ):
     scheduled = 1_796_860_860_000
-    first = _write_normalized_funding_minutes(
-        tmp_path, contract, scheduled_time_ms=scheduled
-    )
+    first = _write_normalized_funding_minutes(tmp_path, contract, scheduled_time_ms=scheduled)
     cursor = FeedCursor(tmp_path, contract)
 
     first_state = cursor.state_for(first)
