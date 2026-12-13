@@ -494,10 +494,12 @@ class RecorderService:
                 if status is not None and status.rebuilt:
                     recovery.notes += (f"{market} {today}: {status.reason}",)
         self._gap_start_ms.clear()
+        minute_ns = MS_PER_MINUTE * NS_PER_MILLISECOND
+        oldest = (now_ns // minute_ns - MAX_GAPFILL_MINUTES) * minute_ns
         for market in self.contract.market_keys():
             stream = f"{market}.kline_1m"
             latest = recovery.last_canonical_ns.get(stream)
-            if latest is not None:
+            if latest is not None and latest >= oldest:
                 day = utc_day(latest)
                 self._gap_start_ms[stream] = self._resume_kline_ms(
                     market, stream, day, latest, rendered.get((market, day), False)
@@ -585,10 +587,10 @@ class RecorderService:
 
         Health still reports the latest event. A successful recovery render
         folded even the unsettled tail. Use that verified cache when possible.
-        Never reopen a frozen day or rewind across a day boundary.
+        A frozen manifest gives only the latest instant, not whether that
+        candle closed. Read the packed stream plus its late file in that
+        case. RawSink appends any correction to the late file alone.
         """
-        if self.sinks[stream].is_frozen(day):
-            return latest // NS_PER_MILLISECOND + MS_PER_MINUTE
         if rendered:
             state, status = self.incremental.load_state(market, day)
             if status.resumed and state.last_canonical.get(stream) == latest and state.klines:

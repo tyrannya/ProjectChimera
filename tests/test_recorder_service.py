@@ -282,6 +282,32 @@ def test_recover_gap_midnight_partial_with_or_without_late_close(tmp_path, last_
     assert [p["startTime"] for _, p in venue.calls] == ([] if last_closed else [opened])
 
 
+def test_recover_gap_frozen_partial_goes_to_late_file_once(tmp_path):
+    with RawSink(tmp_path, UM_KLINE_1M, contract=CONTRACT) as sink:
+        sink.append(kline_event(minute_ms(1438)))
+        sink.append(kline_event(minute_ms(1439), closed=False))
+        sink.freeze_day(DAY)
+        frozen = sink.gz_path(DAY).read_bytes()
+        manifest = sink.manifest_path(DAY).read_bytes()
+
+    now = frozen_clock(minute_ms(1443) * NS_PER_MILLISECOND)
+    service = service_for(tmp_path, gapfill=True, wall_ns=now)
+    service.recover()
+    venue = CappedVenue(1000)
+    service.poller.session = venue
+    assert asyncio.run(service.fill_kline_gap("um")) == 4
+    service._sync()
+    assert venue.calls[0][1]["startTime"] == minute_ms(1439)
+    assert sink.gz_path(DAY).read_bytes() == frozen
+    assert sink.manifest_path(DAY).read_bytes() == manifest
+    assert not sink.events_path(DAY).exists()
+    late = read_raw_events(tmp_path, UM_KLINE_1M, DAY)[-1]
+    assert late.source is EventSource.REST_GAPFILL
+    assert late.minute_open_ms == minute_ms(1439)
+    assert late.payload["k"]["x"] is True
+    assert asyncio.run(service.fill_kline_gap("um")) == 0
+
+
 def test_rollover_preserves_published_websocket_minutes(tmp_path):
     """Cold REST history followed by 36 live minutes, then UTC midnight."""
     import pandas as pd
