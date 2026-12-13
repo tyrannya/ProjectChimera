@@ -317,6 +317,47 @@ def test_later_failed_range_preserves_earlier_fill_and_only_retries_the_hole(tmp
     assert service.recovery.gapfill_rows[UM_KLINE_1M] == 2
 
 
+def test_close_arriving_during_rest_is_not_published_then_replaced(tmp_path, monkeypatch):
+    """Both observations survive. The publisher sees the settled pair only."""
+    import threading
+
+    import pandas as pd
+
+    service = service_for(tmp_path, gapfill=True)
+    service.recover()
+    opened = minute_ms(718)
+    requested, release = threading.Event(), threading.Event()
+
+    def delayed(market, start_ms, end_ms, *, symbol):
+        requested.set()
+        assert release.wait(10)
+        return [kline_rest_row(opened)]
+
+    monkeypatch.setattr(service.poller, "klines", delayed)
+
+    async def scenario():
+        fetch = asyncio.create_task(service.fill_kline_gap("um"))
+        assert await asyncio.to_thread(requested.wait, 5)
+        service._record(kline_event(opened))
+        service._republish = True
+        publish = asyncio.create_task(service._publish())
+        try:
+            # Keep the response pending long enough to expose an unguarded render.
+            done, _ = await asyncio.wait({publish}, timeout=0.5)
+            assert not done
+        finally:
+            release.set()
+            await asyncio.gather(fetch, publish)
+        frame = pd.read_parquet(service.normalizer.parquet_path("um", DAY))
+        assert list(frame.kline_source) == ["REST_GAPFILL"]
+
+    asyncio.run(scenario())
+    assert [e.source for e in read_raw_events(tmp_path, UM_KLINE_1M, DAY)] == [
+        EventSource.WEBSOCKET,
+        EventSource.REST_GAPFILL,
+    ]
+
+
 def test_a_gap_fill_never_asks_for_the_minute_that_is_still_forming(tmp_path):
     """A REST row for the current minute would be a partial candle wearing a
     finished candle's shape, because ``rest_payload`` marks every row closed."""

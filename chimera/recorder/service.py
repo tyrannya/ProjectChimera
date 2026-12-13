@@ -343,6 +343,9 @@ class RecorderService:
         # Successful closed writes since recovery, including late arrivals.
         # The recovery cursor alone is stale by the next UTC rollover.
         self._closed_klines: dict[str, set[int]] = {}
+        # Serialize just one outstanding gap request with publication.
+        # Socket ingestion, heartbeat and fsync never wait on this gate.
+        self._gap_publication = asyncio.Lock()
 
     # --- writing ----------------------------------------------------------
     def _record(self, event: RawEvent) -> None:
@@ -609,17 +612,23 @@ class RecorderService:
             if start_ms in closed:
                 start_ms += MS_PER_MINUTE
                 continue
-            end_ms = start_ms
-            while end_ms < last_closed_open_ms and end_ms + MS_PER_MINUTE not in closed:
-                end_ms += MS_PER_MINUTE
-            try:
-                rows = await asyncio.to_thread(
-                    self.poller.klines, market, start_ms, end_ms, symbol=symbol
-                )
-            except RecorderRestError as exc:
-                self._note(f"{stream} gap-fill failed: {exc}")
-                break
-            self._record_gap_rows(stream, rows)
+            async with self._gap_publication:
+                # A WS close can arrive while a render finishes, or after
+                # dispatch. In the latter case keep both raw observations
+                # and publish only after the response has been folded in.
+                if start_ms in closed:
+                    continue
+                end_ms = start_ms
+                while end_ms < last_closed_open_ms and end_ms + MS_PER_MINUTE not in closed:
+                    end_ms += MS_PER_MINUTE
+                try:
+                    rows = await asyncio.to_thread(
+                        self.poller.klines, market, start_ms, end_ms, symbol=symbol
+                    )
+                except RecorderRestError as exc:
+                    self._note(f"{stream} gap-fill failed: {exc}")
+                    break
+                self._record_gap_rows(stream, rows)
             start_ms = end_ms + MS_PER_MINUTE
         filled = self.health.stream(stream).gapfill_rows - before
         self.recovery.gapfill_rows[stream] = self.recovery.gapfill_rows.get(stream, 0) + filled
@@ -1000,19 +1009,20 @@ class RecorderService:
         when the horizon next crosses a close. The flag is cleared before the
         render, so an event that lands during it is caught by the next check.
         """
-        newest = self._publication_horizon_ms() // MS_PER_MINUTE * MS_PER_MINUTE
-        published = self._published_through_ms
-        if published is not None and newest <= published and not self._republish:
-            return
-        self._republish = False
-        days = {utc_day((newest - MS_PER_MINUTE) * NS_PER_MILLISECOND)}
-        if published is not None:
-            days.add(utc_day(published * NS_PER_MILLISECOND))
-        self._sync()
-        _, through = await asyncio.to_thread(self._render, sorted(days))
-        self._published_through_ms = max(
-            published or 0, through // MS_PER_MINUTE * MS_PER_MINUTE
-        )
+        async with self._gap_publication:
+            newest = self._publication_horizon_ms() // MS_PER_MINUTE * MS_PER_MINUTE
+            published = self._published_through_ms
+            if published is not None and newest <= published and not self._republish:
+                return
+            self._republish = False
+            days = {utc_day((newest - MS_PER_MINUTE) * NS_PER_MILLISECOND)}
+            if published is not None:
+                days.add(utc_day(published * NS_PER_MILLISECOND))
+            self._sync()
+            _, through = await asyncio.to_thread(self._render, sorted(days))
+            self._published_through_ms = max(
+                published or 0, through // MS_PER_MINUTE * MS_PER_MINUTE
+            )
 
     def _publication_horizon_ms(self) -> int:
         """The instant every minute closed at or before is safe to publish. Epoch ms.
