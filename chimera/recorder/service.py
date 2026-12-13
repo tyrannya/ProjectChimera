@@ -343,6 +343,7 @@ class RecorderService:
         # Successful closed writes since recovery, including late arrivals.
         # The recovery cursor alone is stale by the next UTC rollover.
         self._closed_klines: dict[str, set[int]] = {}
+        self._gap_start_ms: dict[str, int] = {}
 
     # --- writing ----------------------------------------------------------
     def _record(self, event: RawEvent) -> None:
@@ -492,6 +493,15 @@ class RecorderService:
                 status = self.incremental.status.get((market, today))
                 if status is not None and status.rebuilt:
                     recovery.notes += (f"{market} {today}: {status.reason}",)
+        self._gap_start_ms.clear()
+        for market in self.contract.market_keys():
+            stream = f"{market}.kline_1m"
+            latest = recovery.last_canonical_ns.get(stream)
+            if latest is not None:
+                day = utc_day(latest)
+                self._gap_start_ms[stream] = self._resume_kline_ms(
+                    market, stream, day, latest, rendered.get((market, day), False)
+                )
         self.health.open_day = today
         self.health.normalized_day = today
         self.recovery = recovery
@@ -568,13 +578,40 @@ class RecorderService:
             self._note(f"could not read {stream} {day}: {exc}")
             return []
 
+    def _resume_kline_ms(
+        self, market: str, stream: str, day: str, latest: int, rendered: bool
+    ) -> int:
+        """Resume after the last final candle, never after a partial update.
+
+        Health still reports the latest event. A successful recovery render
+        folded even the unsettled tail. Use that verified cache when possible.
+        Never reopen a frozen day or rewind across a day boundary.
+        """
+        if self.sinks[stream].is_frozen(day):
+            return latest // NS_PER_MILLISECOND + MS_PER_MINUTE
+        if rendered:
+            state, status = self.incremental.load_state(market, day)
+            if status.resumed and state.last_canonical.get(stream) == latest and state.klines:
+                return max(state.klines) + MS_PER_MINUTE
+
+        # Yesterday at midnight, an authoritative fallback or only partials.
+        # Inspect the kline stream alone, including any late final close.
+        first = latest // NS_PER_MILLISECOND
+        last_closed = None
+        for event in read_raw_events(self.root, stream, day):
+            opened = event.minute_open_ms
+            first = min(first, opened)
+            if event.payload["k"]["x"] is True:
+                last_closed = opened if last_closed is None else max(last_closed, opened)
+        return first if last_closed is None else last_closed + MS_PER_MINUTE
+
     # --- gap fill ---------------------------------------------------------
     async def fill_kline_gap(
         self, market: str, *, since_ns: int | None = None, as_of_ns: int | None = None
     ) -> int:
         """Fetch the closed klines this host may have missed, and record them.
 
-        The window starts at the minute after the last one recorded — or at the
+        The window starts at the minute after the last final candle — or at the
         gap-fill horizon, whichever is later — and ends at the last *closed*
         minute. The currently forming minute is never requested: a REST row for
         it would be a partial candle wearing a closed candle's shape.
@@ -594,10 +631,10 @@ class RecorderService:
         last_closed_open_ms = (now_ns // NS_PER_MILLISECOND) // MS_PER_MINUTE * MS_PER_MINUTE
         last_closed_open_ms -= MS_PER_MINUTE
         horizon_ms = last_closed_open_ms - (MAX_GAPFILL_MINUTES - 1) * MS_PER_MINUTE
-        if since_ns is None:
-            since_ns = self.recovery.last_canonical_ns.get(stream)
         start_ms = (
-            horizon_ms if since_ns is None else since_ns // NS_PER_MILLISECOND + MS_PER_MINUTE
+            self._gap_start_ms.get(stream, horizon_ms)
+            if since_ns is None
+            else since_ns // NS_PER_MILLISECOND + MS_PER_MINUTE
         )
         start_ms = max(start_ms, horizon_ms)
         if start_ms > last_closed_open_ms:

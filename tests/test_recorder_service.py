@@ -238,6 +238,50 @@ def test_a_gap_fill_records_rest_rows_through_the_same_sink_and_labels_them(tmp_
     assert service.health.stream(UM_KLINE_1M).gapfill_rows == 2
 
 
+@pytest.mark.parametrize("market", ["um", "spot"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_recover_gap_keeps_health_cursor_but_fills_partial_tail(tmp_path, market, cached):
+    stream = f"{market}.kline_1m"
+    with RawSink(tmp_path, stream, contract=CONTRACT) as sink:
+        sink.append(kline_event(minute_ms(716), stream=stream))
+        sink.append(kline_event(minute_ms(717), stream=stream, closed=False))
+        sink.sync()
+    if cached:
+        service_for(tmp_path).recover()
+    with RawSink(tmp_path, stream, contract=CONTRACT) as sink:
+        sink.append(kline_event(minute_ms(719), stream=stream, closed=False))
+        sink.sync()
+
+    service = service_for(tmp_path, gapfill=True)
+    venue = CappedVenue(1000)
+    service.poller.session = venue
+    recovery = service.recover()
+    assert recovery.last_canonical_ns[stream] == minute_ms(719) * NS_PER_MILLISECOND
+    assert asyncio.run(service.fill_kline_gap(market)) == 3
+    assert [(p["startTime"], p["endTime"]) for _, p in venue.calls] == [
+        (minute_ms(717), minute_ms(719))
+    ]
+    assert asyncio.run(service.fill_kline_gap(market)) == 0
+
+
+@pytest.mark.parametrize("last_closed", [False, True])
+def test_recover_gap_midnight_partial_with_or_without_late_close(tmp_path, last_closed):
+    opened = minute_ms(1439)
+    with RawSink(tmp_path, UM_KLINE_1M, contract=CONTRACT) as sink:
+        sink.append(kline_event(opened, closed=False))
+        if last_closed:
+            sink.append(kline_event(opened))
+        sink.sync()
+    service = service_for(
+        tmp_path, gapfill=True, wall_ns=frozen_clock((opened + 65_000) * NS_PER_MILLISECOND)
+    )
+    service.recover()
+    venue = CappedVenue(1000)
+    service.poller.session = venue
+    assert asyncio.run(service.fill_kline_gap("um")) == (0 if last_closed else 1)
+    assert [p["startTime"] for _, p in venue.calls] == ([] if last_closed else [opened])
+
+
 def test_rollover_preserves_published_websocket_minutes(tmp_path):
     """Cold REST history followed by 36 live minutes, then UTC midnight."""
     import pandas as pd
