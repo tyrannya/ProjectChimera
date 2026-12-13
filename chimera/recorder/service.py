@@ -340,6 +340,10 @@ class RecorderService:
         #: Set when a folded stream records an event inside a minute already
         #: published: the publisher renders at its next check. See `_record`.
         self._republish = False
+        # Successful closed writes since recovery, including late arrivals.
+        # The recovery cursor alone is stale by the next UTC rollover.
+        self._closed_klines: dict[str, set[int]] = {}
+        self._gap_start_ms: dict[str, int] = {}
 
     # --- writing ----------------------------------------------------------
     def _record(self, event: RawEvent) -> None:
@@ -401,6 +405,11 @@ class RecorderService:
             # without it, or a late mark. Without this the row waited for the
             # horizon to cross another close -- up to a minute more.
             self._republish = True
+        if result.accepted and event.stream.endswith(".kline_1m"):
+            # Only a final candle covers the open. A partial frame can be
+            # newer than a real hole and must not suppress a REST request.
+            if event.payload["k"]["x"] is True:
+                self._closed_klines.setdefault(event.stream, set()).add(event.minute_open_ms)
         if event.source is EventSource.REST_GAPFILL and result.accepted:
             stream.gapfill_rows += 1
 
@@ -484,6 +493,17 @@ class RecorderService:
                 status = self.incremental.status.get((market, today))
                 if status is not None and status.rebuilt:
                     recovery.notes += (f"{market} {today}: {status.reason}",)
+        self._gap_start_ms.clear()
+        minute_ns = MS_PER_MINUTE * NS_PER_MILLISECOND
+        oldest = (now_ns // minute_ns - MAX_GAPFILL_MINUTES) * minute_ns
+        for market in self.contract.market_keys():
+            stream = f"{market}.kline_1m"
+            latest = recovery.last_canonical_ns.get(stream)
+            if latest is not None and latest >= oldest:
+                day = utc_day(latest)
+                self._gap_start_ms[stream] = self._resume_kline_ms(
+                    market, stream, day, latest, rendered.get((market, day), False)
+                )
         self.health.open_day = today
         self.health.normalized_day = today
         self.recovery = recovery
@@ -560,11 +580,40 @@ class RecorderService:
             self._note(f"could not read {stream} {day}: {exc}")
             return []
 
+    def _resume_kline_ms(
+        self, market: str, stream: str, day: str, latest: int, rendered: bool
+    ) -> int:
+        """Resume after the last final candle, never after a partial update.
+
+        Health still reports the latest event. A successful recovery render
+        folded even the unsettled tail. Use that verified cache when possible.
+        A frozen manifest gives only the latest instant, not whether that
+        candle closed. Read the packed stream plus its late file in that
+        case. RawSink appends any correction to the late file alone.
+        """
+        if rendered:
+            state, status = self.incremental.load_state(market, day)
+            if status.resumed and state.last_canonical.get(stream) == latest and state.klines:
+                return max(state.klines) + MS_PER_MINUTE
+
+        # Yesterday at midnight, an authoritative fallback or only partials.
+        # Inspect the kline stream alone, including any late final close.
+        first = latest // NS_PER_MILLISECOND
+        last_closed = None
+        for event in read_raw_events(self.root, stream, day):
+            opened = event.minute_open_ms
+            first = min(first, opened)
+            if event.payload["k"]["x"] is True:
+                last_closed = opened if last_closed is None else max(last_closed, opened)
+        return first if last_closed is None else last_closed + MS_PER_MINUTE
+
     # --- gap fill ---------------------------------------------------------
-    async def fill_kline_gap(self, market: str, *, since_ns: int | None = None) -> int:
+    async def fill_kline_gap(
+        self, market: str, *, since_ns: int | None = None, as_of_ns: int | None = None
+    ) -> int:
         """Fetch the closed klines this host may have missed, and record them.
 
-        The window starts at the minute after the last one recorded — or at the
+        The window starts at the minute after the last final candle — or at the
         gap-fill horizon, whichever is later — and ends at the last *closed*
         minute. The currently forming minute is never requested: a REST row for
         it would be a partial candle wearing a closed candle's shape.
@@ -579,26 +628,49 @@ class RecorderService:
         if stream not in self.sinks:
             return 0
         now_ns = self._wall_ns()
+        if as_of_ns is not None:
+            now_ns = min(now_ns, as_of_ns)
         last_closed_open_ms = (now_ns // NS_PER_MILLISECOND) // MS_PER_MINUTE * MS_PER_MINUTE
         last_closed_open_ms -= MS_PER_MINUTE
         horizon_ms = last_closed_open_ms - (MAX_GAPFILL_MINUTES - 1) * MS_PER_MINUTE
-        if since_ns is None:
-            since_ns = self.recovery.last_canonical_ns.get(stream)
         start_ms = (
-            horizon_ms if since_ns is None else since_ns // NS_PER_MILLISECOND + MS_PER_MINUTE
+            self._gap_start_ms.get(stream, horizon_ms)
+            if since_ns is None
+            else since_ns // NS_PER_MILLISECOND + MS_PER_MINUTE
         )
         start_ms = max(start_ms, horizon_ms)
         if start_ms > last_closed_open_ms:
             return 0
         symbol = self.contract.market(market).symbol
-        try:
-            rows = await asyncio.to_thread(
-                self.poller.klines, market, start_ms, last_closed_open_ms, symbol=symbol
-            )
-        except RecorderRestError as exc:
-            self._note(f"{stream} gap-fill failed: {exc}")
-            return 0
         before = self.health.stream(stream).gapfill_rows
+        # Request only contiguous holes. Never refetch a published WS close
+        # just because it arrived after startup: an equivalent REST row has
+        # different provenance and would change the normalized minute digest.
+        # Recheck coverage after each await, and retain every returned row.
+        closed = self._closed_klines.setdefault(stream, set())
+        while start_ms <= last_closed_open_ms:
+            if start_ms in closed:
+                start_ms += MS_PER_MINUTE
+                continue
+            end_ms = start_ms
+            while end_ms < last_closed_open_ms and end_ms + MS_PER_MINUTE not in closed:
+                end_ms += MS_PER_MINUTE
+            try:
+                rows = await asyncio.to_thread(
+                    self.poller.klines, market, start_ms, end_ms, symbol=symbol
+                )
+            except RecorderRestError as exc:
+                self._note(f"{stream} gap-fill failed: {exc}")
+                break
+            self._record_gap_rows(stream, rows)
+            start_ms = end_ms + MS_PER_MINUTE
+        filled = self.health.stream(stream).gapfill_rows - before
+        self.recovery.gapfill_rows[stream] = self.recovery.gapfill_rows.get(stream, 0) + filled
+        if filled:
+            logger.info("%s gap-filled %d closed minute(s)", stream, filled)
+        return filled
+
+    def _record_gap_rows(self, stream: str, rows: Sequence[Sequence[Any]]) -> None:
         now = self._wall_ns()
         mono = time.monotonic_ns()
         for row in rows:
@@ -619,11 +691,6 @@ class RecorderService:
                     source=EventSource.REST_GAPFILL,
                 )
             )
-        filled = self.health.stream(stream).gapfill_rows - before
-        self.recovery.gapfill_rows[stream] = self.recovery.gapfill_rows.get(stream, 0) + filled
-        if filled:
-            logger.info("%s gap-filled %d closed minute(s)", stream, filled)
-        return filled
 
     async def poll_funding(self, *, since_ms: int | None = None) -> int:
         """Fetch realised settlements and record every one the exchange returns.
@@ -945,8 +1012,24 @@ class RecorderService:
             self._frozen_after[closed] = time.monotonic() + self.rotation_grace_s
             await asyncio.to_thread(self._render, [closed])
             if self.gapfill:
+                # Pin the range before waiting. A rotation exactly on a close
+                # must give the live frame its normal settlement window. Only
+                # maintenance waits, never the publisher. A correction beyond
+                # the cap remains visible to strict replay, like any late row.
+                as_of = self._wall_ns()
+                minute_ns = MS_PER_MINUTE * NS_PER_MILLISECOND
+                remaining = self.publish_settle_cap_s - (as_of % minute_ns) / NS_PER_SECOND
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
                 for market in self.contract.market_keys():
-                    await self.fill_kline_gap(market)
+                    await self.fill_kline_gap(market, as_of_ns=as_of)
+            # Keep the current day and the portion of yesterday that is
+            # still inside the rolling REST horizon, even with gap-fill off.
+            floor = (
+                day_start_ns(today) // NS_PER_MILLISECOND - MAX_GAPFILL_MINUTES * MS_PER_MINUTE
+            )
+            for stream, opens in self._closed_klines.items():
+                self._closed_klines[stream] = {ms for ms in opens if ms >= floor}
         await asyncio.to_thread(self._freeze_due)
         # Raw first, always. A cursor may only ever claim material the raw files
         # already hold durably, so the fsync happens before anything folds.
