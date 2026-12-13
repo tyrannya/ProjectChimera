@@ -317,45 +317,71 @@ def test_later_failed_range_preserves_earlier_fill_and_only_retries_the_hole(tmp
     assert service.recovery.gapfill_rows[UM_KLINE_1M] == 2
 
 
-def test_close_arriving_during_rest_is_not_published_then_replaced(tmp_path, monkeypatch):
-    """Both observations survive. The publisher sees the settled pair only."""
+def test_rollover_allows_in_flight_closes_to_settle_before_requesting(tmp_path, monkeypatch):
+    now = [minute_ms(1439) * NS_PER_MILLISECOND]
+    service = service_for(tmp_path, wall_ns=lambda: now[0], gapfill=True)
+    for stream in ("um.kline_1m", "spot.kline_1m"):
+        service._record(kline_event(minute_ms(1438), stream=stream))
+    service.recover()
+    now[0] = (minute_ms(1440) + 100) * NS_PER_MILLISECOND
+    waits = []
+
+    async def settle(seconds):
+        waits.append(seconds)
+        for stream in ("um.kline_1m", "spot.kline_1m"):
+            service._record(kline_event(minute_ms(1439), stream=stream))
+        now[0] += int(seconds * 1_000_000_000)
+
+    monkeypatch.setattr(asyncio, "sleep", settle)
+    venue = CappedVenue(1000)
+    service.poller.session = venue
+    asyncio.run(service._maintain())
+    assert waits == [pytest.approx(service.publish_settle_cap_s - 0.1)]
+    assert not venue.calls
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_slow_gap_request_does_not_block_new_publication(tmp_path, monkeypatch, failed):
+    """Even a retried or failed request must not own the publication cadence."""
     import threading
 
     import pandas as pd
 
     service = service_for(tmp_path, gapfill=True)
     service.recover()
-    opened = minute_ms(718)
     requested, release = threading.Event(), threading.Event()
 
     def delayed(market, start_ms, end_ms, *, symbol):
         requested.set()
         assert release.wait(10)
-        return [kline_rest_row(opened)]
+        if failed:
+            from chimera.recorder.rest import RecorderRestError, RestFailure
+
+            raise RecorderRestError(RestFailure.SHAPE, "unavailable")
+        return [kline_rest_row(minute_ms(717))]
 
     monkeypatch.setattr(service.poller, "klines", delayed)
 
     async def scenario():
         fetch = asyncio.create_task(service.fill_kline_gap("um"))
         assert await asyncio.to_thread(requested.wait, 5)
-        service._record(kline_event(opened))
-        service._republish = True
-        publish = asyncio.create_task(service._publish())
         try:
-            # Keep the response pending long enough to expose an unguarded render.
-            done, _ = await asyncio.wait({publish}, timeout=0.5)
-            assert not done
+            # A genuinely late close inside the requested window stays raw.
+            service._record(kline_event(minute_ms(717)))
+            service._record(kline_event(minute_ms(718), stream="spot.kline_1m"))
+            await asyncio.wait_for(service._publish(), timeout=3)
+            frame = pd.read_parquet(service.normalizer.parquet_path("spot", DAY))
+            assert list(frame.kline_source) == ["WEBSOCKET"]
         finally:
             release.set()
-            await asyncio.gather(fetch, publish)
-        frame = pd.read_parquet(service.normalizer.parquet_path("um", DAY))
-        assert list(frame.kline_source) == ["REST_GAPFILL"]
+            await fetch
 
     asyncio.run(scenario())
-    assert [e.source for e in read_raw_events(tmp_path, UM_KLINE_1M, DAY)] == [
-        EventSource.WEBSOCKET,
-        EventSource.REST_GAPFILL,
-    ]
+    expected = [EventSource.WEBSOCKET]
+    if not failed:
+        expected.append(EventSource.REST_GAPFILL)
+    assert [e.source for e in read_raw_events(tmp_path, UM_KLINE_1M, DAY)] == expected
+    assert any("gap-fill failed" in note for note in service.health.errors) == failed
 
 
 def test_a_gap_fill_never_asks_for_the_minute_that_is_still_forming(tmp_path):
