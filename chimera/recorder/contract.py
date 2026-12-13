@@ -1,5 +1,4 @@
-"""The prospective recorder's contract: what is recorded, and where the
-prospective boundary will live.
+"""Recorder acquisition contracts, with a boundary only for prospective recording.
 
 A recorder contract is the forward-looking counterpart of
 :mod:`nn.research_contract`. A research contract answers "what may this
@@ -25,6 +24,8 @@ A missing key would be a contract that forgot to say where its boundary is; an
 explicit ``null`` is a contract that says it does not have one yet.
 :meth:`RecorderContract.with_prospective_from` is the only way one is set, it is
 pure, it writes nothing, and it refuses to move a boundary that already exists.
+Engineering acquisitions use a separate schema without boundary fields and
+record diagnostic data under ``engineering/<contract_id>``.
 
 **Activation is a reviewed commit, not something a running recorder does.**
 Amendment A7 of the adopted plan settled what the earlier prose left
@@ -78,6 +79,13 @@ CONTRACTS_DIR = Path(__file__).resolve().parent / "contracts"
 #: change of identity rather than a silent reinterpretation of old hashes.
 CONTRACT_SCHEMA = "chimera.recorder-contract/1"
 
+#: Diagnostic acquisition schema. Its boundary fields are absent and refused
+#: if supplied. The schema and its per-market symbol lists are hashed.
+ENGINEERING_CONTRACT_SCHEMA = "chimera.recorder-engineering-contract/1"
+
+#: Every acquisition schema this build parses.
+CONTRACT_SCHEMAS: frozenset[str] = frozenset({CONTRACT_SCHEMA, ENGINEERING_CONTRACT_SCHEMA})
+
 #: The prospective generation the demo records. The only committed contract.
 GEN3_CONTRACT_ID = "btcusdt-prospective-gen3"
 
@@ -130,18 +138,35 @@ REQUIRED_FIELDS: tuple[str, ...] = (
     "recorder_version_policy",
 )
 
+#: The two keys that exist only because a contract intends to become evidence.
+#: Required under :data:`CONTRACT_SCHEMA`, refused under
+#: :data:`ENGINEERING_CONTRACT_SCHEMA`.
+BOUNDARY_FIELDS: tuple[str, ...] = ("prospective_from", "boundary_rule")
+
+#: Keys an ENGINEERING contract file must carry: the acquisition-defining fields
+#: and nothing about a boundary.
+ENGINEERING_REQUIRED_FIELDS: tuple[str, ...] = tuple(
+    name for name in REQUIRED_FIELDS if name not in BOUNDARY_FIELDS
+)
+
 #: Keys a contract file may also carry, and which say nothing about what is
 #: acquired. Excluded from :func:`canonical_material`, so editing the prose of a
 #: committed contract does not invent a new prospective generation.
 DOCUMENTARY_FIELDS: tuple[str, ...] = ("description",)
 
-#: The three fields that identify one market inside a contract.
+#: The market fields in each acquisition schema.
 MARKET_FIELDS: tuple[str, ...] = ("symbol", "instrument", "quote")
+ENGINEERING_MARKET_FIELDS: tuple[str, ...] = ("symbols", "instrument", "quote")
 
 #: Characters a market key or stream name may use. A stream id is also a
 #: directory name, so the alphabet is the one that survives every filesystem
 #: this project runs on.
 _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+_ENGINEERING_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"AUX", "CON", "NUL", "PRN"}
+    | {f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)}
+)
 
 
 class RecorderContractError(ValueError):
@@ -169,22 +194,42 @@ class Market:
     def to_dict(self) -> dict[str, str]:
         return {"symbol": self.symbol, "instrument": self.instrument, "quote": self.quote}
 
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        """The prospective market's single instrument symbol."""
+        return (self.symbol,)
+
+
+@dataclass(frozen=True)
+class EngineeringMarket:
+    """A market prefix whose streams each cover the declared symbols."""
+
+    key: str
+    symbols: tuple[str, ...]
+    instrument: str
+    quote: str
+
+    def to_dict(self) -> dict[str, str | list[str]]:
+        return {
+            "symbols": list(self.symbols),
+            "instrument": self.instrument,
+            "quote": self.quote,
+        }
+
 
 @dataclass(frozen=True)
 class RecorderContract:
-    """One committed prospective generation.
+    """One prospective or engineering acquisition.
 
-    Every field except :attr:`description` and :attr:`source` is part of
-    :attr:`contract_hash`. ``streams``, ``required_for_coverage``, ``markets``
-    and ``sealed_regions_inherited`` are normalised at parse time — sorted,
-    deduplicated, case-normalised — so a file's key order and stream order are
-    presentation rather than identity.
+    The contract hash covers the acquisition as serialized under its schema.
+    Lists and maps are normalized at parse time, so key and stream order do
+    not affect the identity.
     """
 
     contract_id: str
     generation: int
     exchange: str
-    markets: tuple[Market, ...]
+    markets: tuple[Market | EngineeringMarket, ...]
     streams: tuple[str, ...]
     required_for_coverage: tuple[str, ...]
     minute_key: str
@@ -201,6 +246,32 @@ class RecorderContract:
     #: outside equality and outside the hash: the same contract is the same
     #: contract from any checkout, and a path is a fact about a machine.
     source: Path | None = field(default=None, compare=False, repr=False)
+    #: The acquisition schema contributes to the contract hash.
+    schema: str = CONTRACT_SCHEMA
+
+    def __post_init__(self) -> None:
+        if self.is_engineering:
+            if self.prospective_from is not None or self.boundary_rule:
+                raise ProspectiveBoundaryError(
+                    "an engineering contract has no prospective boundary"
+                )
+            if (
+                not self.contract_id
+                or set(self.contract_id) - _ENGINEERING_ID_CHARS
+                or self.contract_id.upper() in _WINDOWS_DEVICE_NAMES
+            ):
+                where = f"{self.source}: " if self.source is not None else ""
+                raise RecorderContractError(
+                    f"{where}engineering contract_id {self.contract_id!r} must be a portable "
+                    "path component using [a-z0-9_-]"
+                )
+        if any(
+            isinstance(market, EngineeringMarket) != self.is_engineering
+            for market in self.markets
+        ):
+            raise RecorderContractError(
+                "market declarations must match the recorder contract_schema"
+            )
 
     @property
     def contract_hash(self) -> str:
@@ -227,7 +298,12 @@ class RecorderContract:
         """
         return self.prospective_from is not None
 
-    def market(self, key: str) -> Market:
+    @property
+    def is_engineering(self) -> bool:
+        """Whether this acquisition uses the diagnostic-only schema."""
+        return self.schema == ENGINEERING_CONTRACT_SCHEMA
+
+    def market(self, key: str) -> Market | EngineeringMarket:
         """The market a stream prefix names. An unknown key is refused."""
         for entry in self.markets:
             if entry.key == key:
@@ -245,6 +321,23 @@ class RecorderContract:
         """Every declared stream belonging to one market, in canonical order."""
         self.market(market)
         return tuple(name for name in self.streams if name.split(".", 1)[0] == market)
+
+    def symbols_for(self, stream_id: str) -> tuple[str, ...]:
+        """The canonical symbol list for a declared full stream id."""
+        if stream_id not in self.streams:
+            raise RecorderContractError(
+                f"recorder contract {self.label} has undeclared stream {stream_id!r}"
+            )
+        return self.market(stream_id.partition(".")[0]).symbols
+
+    def symbol_for(self, stream_id: str) -> str:
+        """The symbol for a stream declaring a single instrument."""
+        symbols = self.symbols_for(stream_id)
+        if len(symbols) != 1:
+            raise RecorderContractError(
+                f"stream {stream_id!r} declares multiple symbols: {symbols}"
+            )
+        return symbols[0]
 
     def minute_indexed_required(self) -> tuple[str, ...]:
         """The required streams the archive gate counts in minutes, in canonical order.
@@ -283,6 +376,9 @@ class RecorderContract:
         pre-activation engineering data under its own identity instead of being
         relabelled by a later activation.
         """
+        if self.is_engineering:
+            # Several engineering acquisitions can share a generation.
+            return Path(base) / "engineering" / self.contract_id
         return Path(base) / "prospective" / f"gen{self.generation}"
 
     def with_prospective_from(self, instant: datetime) -> "RecorderContract":
@@ -299,6 +395,13 @@ class RecorderContract:
         supplies the instant, and committing the resulting file is what makes it
         real.
         """
+        if self.is_engineering:
+            raise ProspectiveBoundaryError(
+                f"recorder contract {self.label} is written under "
+                f"{ENGINEERING_CONTRACT_SCHEMA!r} and has no prospective boundary to fix. "
+                "A prospective acquisition requires a separate contract with its own id, "
+                "hash and storage root."
+            )
         if self.prospective_from is not None:
             raise ProspectiveBoundaryError(
                 f"recorder contract {self.label} already fixes prospective_from at "
@@ -310,8 +413,14 @@ class RecorderContract:
 
     def to_dict(self) -> dict[str, Any]:
         """The contract as a JSON document, in the shape the committed file has."""
+        boundary = {}
+        if not self.is_engineering:
+            boundary = {
+                "prospective_from": self._boundary_text(),
+                "boundary_rule": self.boundary_rule,
+            }
         return {
-            "contract_schema": CONTRACT_SCHEMA,
+            "contract_schema": self.schema,
             "contract_id": self.contract_id,
             "generation": self.generation,
             "exchange": self.exchange,
@@ -320,8 +429,7 @@ class RecorderContract:
             "required_for_coverage": list(self.required_for_coverage),
             "timezone": CONTRACT_TIMEZONE,
             "minute_key": self.minute_key,
-            "prospective_from": self._boundary_text(),
-            "boundary_rule": self.boundary_rule,
+            **boundary,
             "sealed_regions_inherited": dict(self.sealed_regions_inherited),
             "storage_layout_version": self.storage_layout_version,
             "checksum_scheme": self.checksum_scheme,
@@ -338,14 +446,18 @@ class RecorderContract:
         change — so the hash travels with it, together with the boundary state
         the day was recorded under.
         """
-        return {
-            "contract_schema": CONTRACT_SCHEMA,
+        block: dict[str, Any] = {
+            "contract_schema": self.schema,
             "contract_id": self.contract_id,
             "contract_hash": self.contract_hash,
             "generation": self.generation,
             "storage_layout_version": self.storage_layout_version,
-            "prospective_from": self._boundary_text(),
         }
+        if self.is_engineering:
+            block["evidence_class"] = "DIAGNOSTIC"
+        else:
+            block["prospective_from"] = self._boundary_text()
+        return block
 
     def _boundary_text(self) -> str | None:
         if self.prospective_from is None:
@@ -359,32 +471,16 @@ def canonical_material(contract: RecorderContract) -> str:
     Everything acquisition-defining and nothing else, normalised so that two
     files describing the same acquisition hash the same however they are
     written: keys sorted, no insignificant whitespace, streams in canonical
-    order, the boundary as a UTC ISO-8601 instant or ``null``, and the
+    order, any prospective boundary as a UTC ISO-8601 instant or ``null``, and the
     documentary fields (:data:`DOCUMENTARY_FIELDS`) absent.
 
     ``ensure_ascii=False`` with an explicit UTF-8 encode at the call site: the
     bytes hashed are the same on a machine whose default encoding is cp1251 as
     on one whose default is UTF-8.
     """
-    material = {
-        "contract_schema": CONTRACT_SCHEMA,
-        "contract_id": contract.contract_id,
-        "generation": contract.generation,
-        "exchange": contract.exchange,
-        "markets": {entry.key: entry.to_dict() for entry in contract.markets},
-        "streams": list(contract.streams),
-        "required_for_coverage": list(contract.required_for_coverage),
-        "timezone": CONTRACT_TIMEZONE,
-        "minute_key": contract.minute_key,
-        "prospective_from": contract._boundary_text(),
-        "boundary_rule": contract.boundary_rule,
-        "sealed_regions_inherited": dict(contract.sealed_regions_inherited),
-        "storage_layout_version": contract.storage_layout_version,
-        "checksum_scheme": contract.checksum_scheme,
-        "coverage_rule": contract.coverage_rule,
-        "reconciliation_rule": contract.reconciliation_rule,
-        "recorder_version_policy": contract.recorder_version_policy,
-    }
+    material = contract.to_dict()
+    for key in DOCUMENTARY_FIELDS:
+        del material[key]
     return json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -458,34 +554,67 @@ def _stream_list(value: Any, key: str, where: str) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-def _parse_markets(payload: Mapping[str, Any], where: str) -> tuple[Market, ...]:
+def _engineering_symbols(value: Any, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise RecorderContractError(f"{where} must be a non-empty list of symbols")
+    symbols: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, str):
+            raise RecorderContractError(f"{where} holds a non-string symbol {entry!r}")
+        name = entry.strip()
+        symbol = name.upper()
+        if not name or set(name) - _NAME_CHARS or symbol in _WINDOWS_DEVICE_NAMES:
+            raise RecorderContractError(
+                f"{where} symbol {entry!r} must use a portable path name ([A-Za-z0-9_])"
+            )
+        if symbol in symbols:
+            raise RecorderContractError(f"{where} lists {symbol!r} more than once")
+        symbols.add(symbol)
+    return tuple(sorted(symbols))
+
+
+def _parse_markets(
+    payload: Mapping[str, Any], where: str, *, engineering: bool
+) -> tuple[Market | EngineeringMarket, ...]:
     raw = payload["markets"]
     if not isinstance(raw, Mapping) or not raw:
         raise RecorderContractError(f"{where}markets must be a non-empty object")
-    markets: list[Market] = []
-    for key in sorted(raw):
+    fields = ENGINEERING_MARKET_FIELDS if engineering else MARKET_FIELDS
+    markets: list[Market | EngineeringMarket] = []
+    seen_keys: set[str] = set()
+    for key, entry in raw.items():
         if not isinstance(key, str) or not key or set(key) - _NAME_CHARS:
             raise RecorderContractError(f"{where}markets key {key!r} is not a stream prefix")
-        entry = raw[key]
+        if engineering:
+            normalized_key = key.upper()
+            if normalized_key in _WINDOWS_DEVICE_NAMES:
+                raise RecorderContractError(
+                    f"{where}markets key {key!r} is a reserved device name"
+                )
+            if normalized_key in seen_keys:
+                raise RecorderContractError(
+                    f"{where}markets keys must be distinct ignoring case: {key!r}"
+                )
+            seen_keys.add(normalized_key)
         if not isinstance(entry, Mapping):
             raise RecorderContractError(f"{where}markets.{key} must be an object")
-        unknown = sorted(set(entry) - set(MARKET_FIELDS))
-        missing = sorted(set(MARKET_FIELDS) - set(entry))
+        unknown = sorted(set(entry) - set(fields))
+        missing = sorted(set(fields) - set(entry))
         if unknown or missing:
             raise RecorderContractError(
-                f"{where}markets.{key} must carry exactly {list(MARKET_FIELDS)}: "
+                f"{where}markets.{key} must carry exactly {list(fields)}: "
                 f"unexpected {unknown}, missing {missing}"
             )
         prefix = f"{where}markets.{key}."
-        markets.append(
-            Market(
-                key=key,
-                symbol=_text(entry, "symbol", prefix).upper(),
-                instrument=_text(entry, "instrument", prefix).lower(),
-                quote=_text(entry, "quote", prefix).upper(),
-            )
-        )
-    return tuple(markets)
+        instrument = _text(entry, "instrument", prefix).lower()
+        quote = _text(entry, "quote", prefix).upper()
+        if engineering:
+            symbols = _engineering_symbols(entry["symbols"], f"{prefix}symbols")
+            markets.append(EngineeringMarket(key, symbols, instrument, quote))
+        else:
+            symbol = _text(entry, "symbol", prefix).upper()
+            markets.append(Market(key, symbol, instrument, quote))
+    return tuple(sorted(markets, key=lambda market: market.key))
 
 
 def _parse_boundary(payload: Mapping[str, Any], where: str) -> datetime | None:
@@ -526,23 +655,42 @@ def parse_recorder_contract(
     if not isinstance(payload, Mapping):
         raise RecorderContractError(f"{where}a recorder contract must be a JSON object")
 
-    missing = [name for name in REQUIRED_FIELDS if name not in payload]
+    # Read the schema first to know which fields are required.
+    if "contract_schema" not in payload:
+        raise RecorderContractError(f"{where}missing required field(s): ['contract_schema']")
+    schema = payload["contract_schema"]
+    if not isinstance(schema, str) or schema not in CONTRACT_SCHEMAS:
+        raise RecorderContractError(
+            f"{where}contract_schema is {schema!r}, and this build parses "
+            f"{sorted(CONTRACT_SCHEMAS)}. A contract written under another schema is "
+            "refused rather than best-effort parsed"
+        )
+    engineering = schema == ENGINEERING_CONTRACT_SCHEMA
+    required_fields = ENGINEERING_REQUIRED_FIELDS if engineering else REQUIRED_FIELDS
+
+    missing = [name for name in required_fields if name not in payload]
     if missing:
         raise RecorderContractError(f"{where}missing required field(s): {sorted(missing)}")
-    unknown = sorted(set(payload) - set(REQUIRED_FIELDS) - set(DOCUMENTARY_FIELDS))
+
+    if engineering:
+        forbidden = sorted(set(payload) & set(BOUNDARY_FIELDS))
+        if forbidden:
+            raise RecorderContractError(
+                f"{where}an engineering contract carries no {forbidden}. Under "
+                f"{ENGINEERING_CONTRACT_SCHEMA!r} the boundary fields are absent by schema "
+                "rather than null: there is no value to edit, and nothing recorded under "
+                "this contract can become prospective evidence later. An acquisition that "
+                "is meant to accrue evidence is a separate contract under "
+                f"{CONTRACT_SCHEMA!r}, with its own id, hash and storage root"
+            )
+
+    unknown = sorted(set(payload) - set(required_fields) - set(DOCUMENTARY_FIELDS))
     if unknown:
         raise RecorderContractError(
-            f"{where}unknown field(s) {unknown}. A recorder contract carries exactly "
-            f"{sorted(REQUIRED_FIELDS)} plus {sorted(DOCUMENTARY_FIELDS)}; an unrecognised "
+            f"{where}unknown field(s) {unknown}. This contract carries exactly "
+            f"{sorted(required_fields)} plus {sorted(DOCUMENTARY_FIELDS)}; an unrecognised "
             "key is refused rather than ignored, because an ignored key can be a "
             "misspelling of one that defines the acquisition"
-        )
-
-    schema = payload["contract_schema"]
-    if schema != CONTRACT_SCHEMA:
-        raise RecorderContractError(
-            f"{where}contract_schema is {schema!r}, not {CONTRACT_SCHEMA!r}. A contract "
-            "written under another schema is refused rather than best-effort parsed"
         )
 
     zone = payload["timezone"]
@@ -561,16 +709,17 @@ def parse_recorder_contract(
             "meaning"
         )
 
-    markets = _parse_markets(payload, where)
+    markets = _parse_markets(payload, where, engineering=engineering)
     streams = _stream_list(payload["streams"], "streams", where)
+    if engineering and len({stream.lower() for stream in streams}) != len(streams):
+        raise RecorderContractError(f"{where}streams must be distinct ignoring case")
     required = _stream_list(payload["required_for_coverage"], "required_for_coverage", where)
     market_keys = {entry.key for entry in markets}
     orphans = sorted({name for name in streams if name.split(".", 1)[0] not in market_keys})
     if orphans:
         raise RecorderContractError(
             f"{where}streams {orphans} name a market this contract does not declare "
-            f"({sorted(market_keys)}). A stream's market prefix is what resolves it to a "
-            "symbol, so a stream without one records an unnamed instrument"
+            f"({sorted(market_keys)}). A stream's market prefix resolves its symbols."
         )
     unrecorded = sorted(set(required) - set(streams))
     if unrecorded:
@@ -600,8 +749,8 @@ def parse_recorder_contract(
         streams=streams,
         required_for_coverage=required,
         minute_key=_text(payload, "minute_key", where),
-        prospective_from=_parse_boundary(payload, where),
-        boundary_rule=_text(payload, "boundary_rule", where),
+        prospective_from=None if engineering else _parse_boundary(payload, where),
+        boundary_rule="" if engineering else _text(payload, "boundary_rule", where),
         sealed_regions_inherited=tuple(sorted((str(k), str(v)) for k, v in sealed.items())),
         storage_layout_version=layout,
         checksum_scheme=_text(payload, "checksum_scheme", where),
@@ -609,6 +758,7 @@ def parse_recorder_contract(
         reconciliation_rule=_text(payload, "reconciliation_rule", where),
         recorder_version_policy=_text(payload, "recorder_version_policy", where),
         description=description,
+        schema=schema,
         source=source,
     )
 
