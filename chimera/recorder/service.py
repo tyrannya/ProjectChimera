@@ -340,6 +340,9 @@ class RecorderService:
         #: Set when a folded stream records an event inside a minute already
         #: published: the publisher renders at its next check. See `_record`.
         self._republish = False
+        # Successful closed writes since recovery, including late arrivals.
+        # The recovery cursor alone is stale by the next UTC rollover.
+        self._closed_klines: dict[str, set[int]] = {}
 
     # --- writing ----------------------------------------------------------
     def _record(self, event: RawEvent) -> None:
@@ -401,6 +404,11 @@ class RecorderService:
             # without it, or a late mark. Without this the row waited for the
             # horizon to cross another close -- up to a minute more.
             self._republish = True
+        if result.accepted and event.stream.endswith(".kline_1m"):
+            # Only a final candle covers the open. A partial frame can be
+            # newer than a real hole and must not suppress a REST request.
+            if event.payload["k"]["x"] is True:
+                self._closed_klines.setdefault(event.stream, set()).add(event.minute_open_ms)
         if event.source is EventSource.REST_GAPFILL and result.accepted:
             stream.gapfill_rows += 1
 
@@ -591,14 +599,35 @@ class RecorderService:
         if start_ms > last_closed_open_ms:
             return 0
         symbol = self.contract.market(market).symbol
-        try:
-            rows = await asyncio.to_thread(
-                self.poller.klines, market, start_ms, last_closed_open_ms, symbol=symbol
-            )
-        except RecorderRestError as exc:
-            self._note(f"{stream} gap-fill failed: {exc}")
-            return 0
         before = self.health.stream(stream).gapfill_rows
+        # Request only contiguous holes. Never refetch a published WS close
+        # just because it arrived after startup: an equivalent REST row has
+        # different provenance and would change the normalized minute digest.
+        # Recheck coverage after each await, and retain every returned row.
+        closed = self._closed_klines.setdefault(stream, set())
+        while start_ms <= last_closed_open_ms:
+            if start_ms in closed:
+                start_ms += MS_PER_MINUTE
+                continue
+            end_ms = start_ms
+            while end_ms < last_closed_open_ms and end_ms + MS_PER_MINUTE not in closed:
+                end_ms += MS_PER_MINUTE
+            try:
+                rows = await asyncio.to_thread(
+                    self.poller.klines, market, start_ms, end_ms, symbol=symbol
+                )
+            except RecorderRestError as exc:
+                self._note(f"{stream} gap-fill failed: {exc}")
+                break
+            self._record_gap_rows(stream, rows)
+            start_ms = end_ms + MS_PER_MINUTE
+        filled = self.health.stream(stream).gapfill_rows - before
+        self.recovery.gapfill_rows[stream] = self.recovery.gapfill_rows.get(stream, 0) + filled
+        if filled:
+            logger.info("%s gap-filled %d closed minute(s)", stream, filled)
+        return filled
+
+    def _record_gap_rows(self, stream: str, rows: Sequence[Sequence[Any]]) -> None:
         now = self._wall_ns()
         mono = time.monotonic_ns()
         for row in rows:
@@ -619,11 +648,6 @@ class RecorderService:
                     source=EventSource.REST_GAPFILL,
                 )
             )
-        filled = self.health.stream(stream).gapfill_rows - before
-        self.recovery.gapfill_rows[stream] = self.recovery.gapfill_rows.get(stream, 0) + filled
-        if filled:
-            logger.info("%s gap-filled %d closed minute(s)", stream, filled)
-        return filled
 
     async def poll_funding(self, *, since_ms: int | None = None) -> int:
         """Fetch realised settlements and record every one the exchange returns.
@@ -947,6 +971,13 @@ class RecorderService:
             if self.gapfill:
                 for market in self.contract.market_keys():
                     await self.fill_kline_gap(market)
+            # Keep the current day and the portion of yesterday that is
+            # still inside the rolling REST horizon, even with gap-fill off.
+            floor = (
+                day_start_ns(today) // NS_PER_MILLISECOND - MAX_GAPFILL_MINUTES * MS_PER_MINUTE
+            )
+            for stream, opens in self._closed_klines.items():
+                self._closed_klines[stream] = {ms for ms in opens if ms >= floor}
         await asyncio.to_thread(self._freeze_due)
         # Raw first, always. A cursor may only ever claim material the raw files
         # already hold durably, so the fsync happens before anything folds.

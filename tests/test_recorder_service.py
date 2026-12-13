@@ -238,6 +238,85 @@ def test_a_gap_fill_records_rest_rows_through_the_same_sink_and_labels_them(tmp_
     assert service.health.stream(UM_KLINE_1M).gapfill_rows == 2
 
 
+def test_rollover_preserves_published_websocket_minutes(tmp_path):
+    """Cold REST history followed by 36 live minutes, then UTC midnight."""
+    import pandas as pd
+
+    from chimera.recorder.normalize import digest
+
+    now = [minute_ms(1404) * NS_PER_MILLISECOND]
+    service = service_for(tmp_path, wall_ns=lambda: now[0], gapfill=True)
+    service.recover()
+    venue = CappedVenue(1500)
+    service.poller.session = venue
+    for market in ("um", "spot"):
+        assert asyncio.run(service.fill_kline_gap(market)) == 1440
+        for i in range(1404, 1440):
+            service._record(kline_event(minute_ms(i), stream=f"{market}.kline_1m"))
+    now[0] = (minute_ms(1440) + 10_000) * NS_PER_MILLISECOND
+    service._sync()
+    service._render([DAY])
+
+    def published(market):
+        frame = pd.read_parquet(service.normalizer.parquet_path(market, DAY))
+        assert len(frame) == 1440
+        assert set(frame.kline_source.tail(36)) == {"WEBSOCKET"}
+        return digest(frame, market=market)
+
+    before = [published(market) for market in ("um", "spot")]
+    calls = len(venue.calls)
+    asyncio.run(service._maintain())
+    service._sync()
+    service._render([DAY])
+    assert [published(market) for market in ("um", "spot")] == before
+    assert len(venue.calls) == calls
+
+
+@pytest.mark.parametrize("market", ["um", "spot"])
+def test_rest_gap_fill_skips_closed_islands_but_fills_partial_and_absent(tmp_path, market):
+    service = service_for(tmp_path, gapfill=True)
+    stream = f"{market}.kline_1m"
+    service._record(kline_event(minute_ms(714), stream=stream))
+    service.recover()
+    # Both sides of a hole are closed. Neither a high watermark nor the
+    # startup snapshot alone describes which candles are still needed.
+    for i in (715, 718):
+        service._record(kline_event(minute_ms(i), stream=stream))
+    service._record(kline_event(minute_ms(716), stream=stream, closed=False))
+    venue = CappedVenue(1000)
+    service.poller.session = venue
+    assert asyncio.run(service.fill_kline_gap(market)) == 3
+    assert [(p["startTime"], p["endTime"]) for _, p in venue.calls] == [
+        (minute_ms(716), minute_ms(717)),
+        (minute_ms(719), minute_ms(719)),
+    ]
+    assert asyncio.run(service.fill_kline_gap(market)) == 0
+    assert len(venue.calls) == 2
+
+
+def test_later_failed_range_preserves_earlier_fill_and_only_retries_the_hole(tmp_path):
+    service = service_for(
+        tmp_path,
+        gapfill=True,
+        answers=[
+            FakeResponse(payload=[kline_rest_row(minute_ms(717))]),
+            FakeResponse(500, text="down"),
+            FakeResponse(payload=[kline_rest_row(minute_ms(719))]),
+        ],
+    )
+    service.poller.max_attempts = 1
+    service._record(kline_event(minute_ms(716)))
+    service.recover()
+    service._record(kline_event(minute_ms(718)))
+    assert asyncio.run(service.fill_kline_gap("um")) == 1
+    assert any("gap-fill failed" in note for note in service.health.errors)
+    assert asyncio.run(service.fill_kline_gap("um")) == 1
+    assert [p["startTime"] for p in service.poller.session.params] == [
+        minute_ms(i) for i in (717, 719, 719)
+    ]
+    assert service.recovery.gapfill_rows[UM_KLINE_1M] == 2
+
+
 def test_a_gap_fill_never_asks_for_the_minute_that_is_still_forming(tmp_path):
     """A REST row for the current minute would be a partial candle wearing a
     finished candle's shape, because ``rest_payload`` marks every row closed."""
